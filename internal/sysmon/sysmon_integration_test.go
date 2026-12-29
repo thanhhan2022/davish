@@ -163,6 +163,12 @@ func TestTicksMatchFreeAndDf(t *testing.T) {
 	}
 }
 
+// ourCollectors counts the collector shells ("sh -s", whole command line) on
+// this test's SSH connection only: they share its sshd process, the parent of
+// the shell running this check. Another client of the test server (the phone
+// emulator, a second test run) has collectors of its own.
+const ourCollectors = `ps -eo ppid=,args= | awk -v p="$PPID" '$1 == p && $2 == "sh" && $3 == "-s" && NF == 3' | wc -l | tr -d ' '`
+
 func TestStopsWithTheLastUnwatch(t *testing.T) {
 	m, id := connect(t)
 	rec := &ticks{}
@@ -184,8 +190,7 @@ func TestStopsWithTheLastUnwatch(t *testing.T) {
 	if got := rec.count(); got != n {
 		t.Errorf("%d ticks after the last Unwatch", got-n)
 	}
-	// Match whole command lines: the shell running this check mentions "sh -s" too.
-	if out := run(t, m, id, "ps -eo args= | grep -cx 'sh -s' || true"); out != "0" {
+	if out := run(t, m, id, ourCollectors); out != "0" {
 		t.Errorf("collector still running on the server: %s processes", out)
 	}
 }
@@ -253,6 +258,22 @@ func TestProcessesMatchTop(t *testing.T) {
 	}
 }
 
+// The test sshd has no NVIDIA driver: the GPU tab gets an empty list, not
+// an error.
+func TestGPUProcessesWithoutGPU(t *testing.T) {
+	m, id := connect(t)
+	svc := sysmon.New(m, discard{}, quiet(), sysmon.Options{})
+	t.Cleanup(svc.Close)
+
+	list, err := svc.GPUProcesses(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list.Procs == nil || len(list.Procs) != 0 {
+		t.Errorf("procs = %#v; want an empty list", list.Procs)
+	}
+}
+
 func TestSystemInfo(t *testing.T) {
 	m, id := connect(t)
 	svc := sysmon.New(m, discard{}, quiet(), sysmon.Options{})
@@ -301,7 +322,10 @@ func TestNotifiesFailedServiceAndRestartLoop(t *testing.T) {
 	t.Cleanup(s.Close)
 	s.Watch(id)
 
-	deadline := time.Now().Add(15 * time.Second)
+	// Health is read with the first snapshot and then every 30s. The first
+	// read can catch the crash-looping container in its short "running"
+	// moment, so wait for two more reads before giving up.
+	deadline := time.Now().Add(75 * time.Second)
 	for !(rec.has(sysmon.AlertServiceFailed, "davish-crash.service") &&
 		rec.has(sysmon.AlertContainerRestarting, "davish-crashloop")) {
 		if time.Now().After(deadline) {
@@ -332,7 +356,7 @@ func TestIdleSlowsDownAndComesBack(t *testing.T) {
 	if got := rec.count(); got != n {
 		t.Errorf("%d ticks in 6s while idle", got-n)
 	}
-	if out := run(t, m, id, "ps -eo args= | grep -cx 'sh -s' || true"); out != "1" {
+	if out := run(t, m, id, ourCollectors); out != "1" {
 		t.Errorf("collectors on the server while idle: %s", out)
 	}
 

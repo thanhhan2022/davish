@@ -62,6 +62,7 @@
   } | null>(null)
   /** A local key about to be used for this server, asking its passphrase. */
   let using = $state.raw<LocalKey | null>(null)
+  let sending = $state.raw<LocalKey | null>(null)
   let passphrase = $state('')
 
   $effect(() => save('keys', { filter }))
@@ -297,7 +298,15 @@
         auth: 'key',
         keyPath: k.path,
         color: server.color ?? '',
+        tag: server.tag ?? '',
+        // Every field the server has goes back as it was, notes included.
+        notes: server.notes ?? '',
+        group: server.group ?? '',
         jumpID: server.jumpID ?? '',
+        proxyCommand: server.proxyCommand ?? '',
+        controlPath: server.controlPath ?? '',
+        protocol: server.protocol === 'sftp' || server.protocol === 'rdp' ? server.protocol : 'ssh',
+        domain: server.domain ?? '',
         password: '',
         passphrase: pass,
       })
@@ -343,6 +352,19 @@
   onrefresh={() => void refresh()}
 >
   {#snippet actions()}
+    <!-- Written out, not a const, so the desktop build drops the import. -->
+    {#if import.meta.env.MODE === 'mobile' && filter === 'local'}
+      {#await import('./ImportKeyButton.svelte') then m}
+        <m.default
+          taken={localKeys.map((k) => k.name)}
+          serverID={win.serverID}
+          onimported={(k) => void refresh().then(() => (selected = k.path))}
+        />
+      {/await}
+      {#await import('./KeyHandoffReceive.svelte') then m}
+        <m.default onreceived={(k) => void refresh().then(() => (selected = k.path))} />
+      {/await}
+    {/if}
     <button
       class="tool"
       aria-label={t.keys.add[filter]}
@@ -395,12 +417,20 @@
         ongittest={(k, h) => void gitTest(k, h)}
         onpush={(k) => void push(k)}
         onuse={(k) => (k.encrypted ? (using = k) : void use(k, ''))}
+        onsend={import.meta.env.MODE === 'mobile' ? undefined : (k) => (sending = k)}
       />
     {:else}
       <Empty icon="key" title={t.keys.noSelection} />
     {/if}
   {/snippet}
 </FilterShell>
+
+<!-- Written out, not a const, so the phone build drops the import. -->
+{#if import.meta.env.MODE !== 'mobile' && sending}
+  {#await import('./KeyHandoffSend.svelte') then m}
+    <m.default key={sending} onclose={() => (sending = null)} />
+  {/await}
+{/if}
 
 <KeyForm
   kind={form}

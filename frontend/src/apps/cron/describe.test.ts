@@ -93,3 +93,66 @@ group('in English', () => {
     ],
   ])('%s', (s, want) => expect(describe(s)).toBe(want))
 })
+
+group('in Korean', () => {
+  beforeAll(() => loadLang('ko'))
+  afterAll(() => loadLang('vi'))
+
+  it.each([
+    [sched('*/5 * * * *', { minute: range(0, 55, 5) }), '5분마다'],
+    [sched('0 9,18 * * *', { minute: [0], hour: [9, 18] }), '매일 09:00, 18:00에'],
+    [
+      sched('30 9 * * 1-5', { minute: [30], hour: [9], dow: [1, 2, 3, 4, 5], dowAny: false }),
+      '월요일~금요일 09:30에',
+    ],
+    [
+      sched('0 8 1,15 * *', { minute: [0], hour: [8], dom: [1, 15], domAny: false }),
+      '매월 1 및 15일 08:00에',
+    ],
+    [sched('0 12 * 1,7 *', { minute: [0], hour: [12], month: [1, 7] }), '매일 12:00에 (1 및 7월)'],
+  ])('%s', (s, want) => expect(describe(s)).toBe(want))
+})
+
+group('in French', () => {
+  beforeAll(() => loadLang('fr'))
+  afterAll(() => loadLang('vi'))
+
+  it.each([
+    [sched('*/5 * * * *', { minute: range(0, 55, 5) }), 'Toutes les 5 minutes'],
+    [sched('0 9,18 * * *', { minute: [0], hour: [9, 18] }), 'Tous les jours à 09:00, 18:00'],
+    [
+      sched('30 9 * * 1-5', { minute: [30], hour: [9], dow: [1, 2, 3, 4, 5], dowAny: false }),
+      'Du lundi au vendredi à 09:30',
+    ],
+    [
+      sched('0 8 1,15 * *', { minute: [0], hour: [8], dom: [1, 15], domAny: false }),
+      'Le jour 1 et 15 du mois à 08:00',
+    ],
+    [
+      sched('0 12 * 1,7 *', { minute: [0], hour: [12], month: [1, 7] }),
+      'Tous les jours à 12:00 (mois\u00a0: 1 et 7)',
+    ],
+  ])('%s', (s, want) => expect(describe(s)).toBe(want))
+})
+
+group('in Brazilian Portuguese', () => {
+  beforeAll(() => loadLang('pt'))
+  afterAll(() => loadLang('vi'))
+
+  it.each([
+    [sched('*/5 * * * *', { minute: range(0, 55, 5) }), 'A cada 5 minutos'],
+    [sched('0 9,18 * * *', { minute: [0], hour: [9, 18] }), 'Todos os dias às 09:00, 18:00'],
+    [
+      sched('30 9 * * 1-5', { minute: [30], hour: [9], dow: [1, 2, 3, 4, 5], dowAny: false }),
+      'De segunda a sexta às 09:30',
+    ],
+    [
+      sched('0 8 1,15 * *', { minute: [0], hour: [8], dom: [1, 15], domAny: false }),
+      'No dia 1 e 15 do mês às 08:00',
+    ],
+    [
+      sched('0 12 * 1,7 *', { minute: [0], hour: [12], month: [1, 7] }),
+      'Todos os dias às 12:00 (meses: 1 e 7)',
+    ],
+  ])('%s', (s, want) => expect(describe(s)).toBe(want))
+})

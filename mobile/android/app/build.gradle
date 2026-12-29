@@ -1,0 +1,73 @@
+apply plugin: 'com.android.application'
+
+def androidxAppCompatVersion = rootProject.ext.androidxAppCompatVersion
+def androidxCoordinatorLayoutVersion = rootProject.ext.androidxCoordinatorLayoutVersion
+def coreSplashScreenVersion = rootProject.ext.coreSplashScreenVersion
+def junitVersion = rootProject.ext.junitVersion
+def androidxJunitVersion = rootProject.ext.androidxJunitVersion
+def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
+
+// The phone app carries the desktop's version (wails.json), so both builds
+// of one release say the same: 1.18.0 becomes versionCode 11800.
+// wails.json carries the code too, because F-Droid finds new versions by
+// reading it there (metadata/app.davish.mobile.yml in fdroiddata).
+def davishWails = new groovy.json.JsonSlurper().parse(rootProject.file('../../wails.json'))
+def davishVersion = davishWails.info.productVersion
+def davishVersionCode = davishVersion.tokenize('.').collect { it.toInteger() }.inject(0) { acc, n -> acc * 100 + n }
+if (davishWails.androidVersionCode != davishVersionCode) {
+    throw new GradleException("wails.json: androidVersionCode must be ${davishVersionCode} for version ${davishVersion}")
+}
+
+android {
+    namespace = "app.davish.mobile"
+    compileSdk = rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId "app.davish.mobile"
+        minSdkVersion rootProject.ext.minSdkVersion
+        versionCode davishVersionCode
+        versionName davishVersion
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    // Google's encrypted list of dependencies, which only Google Play reads
+    // and F-Droid refuses.
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+    buildTypes {
+        release {
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            // The commit is not in the APK: F-Droid builds it from the same
+            // source and compares the two files.
+            vcsInfo.include = false
+        }
+        // The release for F-Droid (npm run apk:fdroid), which updates the
+        // app itself: src/fdroid takes the install permission away.
+        fdroid {
+            initWith release
+            matchingFallbacks = ['release']
+        }
+    }
+}
+
+dependencies {
+    // libs/mobilecore.aar is the Go core: npm run core (scripts/mobile-core.sh).
+    implementation fileTree(include: ['*.jar', '*.aar'], exclude: ['*-sources.jar'], dir: 'libs')
+    // BiometricPrompt, for the app lock's fingerprint unlock.
+    implementation "androidx.biometric:biometric:$androidxBiometricVersion"
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation project(':capacitor-android')
+    testImplementation "junit:junit:$junitVersion"
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+}
+
+apply from: 'capacitor.build.gradle'

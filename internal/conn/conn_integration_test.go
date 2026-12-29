@@ -11,7 +11,9 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +25,7 @@ import (
 	"davish/internal/apperr"
 	"davish/internal/conn"
 	"davish/internal/events"
+	"davish/internal/platform"
 	"davish/internal/store"
 	"davish/internal/testsshd"
 )
@@ -51,6 +54,19 @@ func (r *recorder) prompts() []conn.HostKeyPrompt {
 	for _, e := range r.events {
 		if p, ok := e.payload.(conn.HostKeyPrompt); ok {
 			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// connected lists the conn:status events that reported the server connected.
+func (r *recorder) connected() []conn.Status {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []conn.Status
+	for _, e := range r.events {
+		if s, ok := e.payload.(conn.Status); ok && e.name == events.ConnStatus && s.State == conn.StateConnected {
+			out = append(out, s)
 		}
 	}
 	return out
@@ -194,6 +210,45 @@ func TestHostKeyChangedIsRefused(t *testing.T) {
 	}
 	if e.m.State(e.id) != conn.StateFailed {
 		t.Errorf("state = %s; want failed", e.m.State(e.id))
+	}
+}
+
+func TestHostKeyChangedThenReplaced(t *testing.T) {
+	e := setup(t, testServer(), conn.Options{})
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	old, _ := ssh.NewPublicKey(pub)
+	pin(t, e.hostKeys, old)
+	ctx := context.Background()
+
+	if _, err := e.m.HostKeyChange(e.id); err == nil {
+		t.Fatal("a change was offered before the server showed one")
+	}
+	if err := e.m.Connect(ctx, e.id); code(err) != apperr.ConnHostKeyChanged {
+		t.Fatalf("err = %v; want CONN_HOSTKEY_CHANGED", err)
+	}
+	ch, err := e.m.HostKeyChange(e.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	real := conn.Fingerprint(testsshd.HostKey(t))
+	if ch.Fingerprint != real || len(ch.Old) != 1 || ch.Old[0].Fingerprint != conn.Fingerprint(old) {
+		t.Fatalf("change = %+v", ch)
+	}
+
+	if err := e.m.ReplaceHostKey(e.id, "SHA256:forged", []string{ch.Old[0].Fingerprint}); err == nil {
+		t.Fatal("replaced with a fingerprint the server never showed")
+	}
+	if err := e.m.ReplaceHostKey(e.id, real, nil); code(err) != apperr.FSStale {
+		t.Fatalf("replace without the old keys shown = %v; want FS_STALE", err)
+	}
+	if err := e.m.ReplaceHostKey(e.id, real, []string{ch.Old[0].Fingerprint}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.m.Connect(ctx, e.id); err != nil {
+		t.Fatalf("connect after replacing: %v", err)
+	}
+	if got := run(t, e.m, e.id, "whoami"); got != testsshd.User {
+		t.Errorf("whoami = %q", got)
 	}
 }
 
@@ -384,5 +439,197 @@ func TestProxyJumpLoopIsRefused(t *testing.T) {
 	}
 	if err := e.m.Connect(ctx, e.id); code(err) != apperr.InvalidInput {
 		t.Fatalf("err = %v; want INVALID_INPUT", err)
+	}
+}
+
+// A probe that hangs on a slow login shell must not hold up connecting: the
+// server is reported connected at once and the OS follows.
+func TestConnectDoesNotWaitForPlatformDetection(t *testing.T) {
+	release := make(chan struct{})
+	e := setup(t, testServer(), conn.Options{
+		DetectPlatform: func(ctx context.Context, _ *ssh.Client) platform.OS {
+			select {
+			case <-release:
+				return platform.Linux
+			case <-ctx.Done():
+				return platform.Unknown
+			}
+		},
+	})
+	pin(t, e.hostKeys, testsshd.HostKey(t))
+
+	start := time.Now()
+	if err := e.m.Connect(context.Background(), e.id); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("Connect took %v while detection was blocked", d)
+	}
+	first := e.rec.connected()
+	if len(first) != 1 || first[0].Platform != "" {
+		t.Fatalf("connected events before detection = %+v; want one without a platform", first)
+	}
+	if got := e.m.Platform(e.id); got != platform.Unknown {
+		t.Errorf("Platform while detecting = %q", got)
+	}
+
+	// Callers that must choose by OS wait; a short deadline shows it.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if got := e.m.WaitPlatform(ctx, e.id); got != platform.Unknown {
+		t.Errorf("WaitPlatform before the answer = %q", got)
+	}
+
+	close(release)
+	if got := e.m.WaitPlatform(context.Background(), e.id); got != platform.Linux {
+		t.Fatalf("WaitPlatform = %q; want linux", got)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for len(e.rec.connected()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	all := e.rec.connected()
+	if len(all) != 2 || all[1].Platform != platform.Linux {
+		t.Fatalf("connected events = %+v; want a second one carrying linux", all)
+	}
+}
+
+// The real probe, against the Linux test sshd.
+func TestPlatformIsDetectedAfterConnecting(t *testing.T) {
+	e := setup(t, testServer(), conn.Options{})
+	pin(t, e.hostKeys, testsshd.HostKey(t))
+	if err := e.m.Connect(context.Background(), e.id); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.m.WaitPlatform(context.Background(), e.id); got != platform.Linux {
+		t.Fatalf("WaitPlatform = %q; want linux", got)
+	}
+}
+
+// The test sshd is Ubuntu: the status carries its logo, and the store keeps
+// it, so the lists show it before the next connection.
+func TestDistroIsDetectedAndSaved(t *testing.T) {
+	e := setup(t, testServer(), conn.Options{})
+	pin(t, e.hostKeys, testsshd.HostKey(t))
+	if err := e.m.Connect(context.Background(), e.id); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if c := e.rec.connected(); len(c) > 0 && c[len(c)-1].Distro != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	c := e.rec.connected()
+	if len(c) == 0 || c[len(c)-1].Distro != "ubuntu" {
+		t.Fatalf("connected events = %+v; want a last one with distro ubuntu", c)
+	}
+	srv, err := e.store.Server(context.Background(), e.id)
+	if err != nil || srv.Distro != "ubuntu" {
+		t.Fatalf("stored distro = %q, %v", srv.Distro, err)
+	}
+}
+
+// A ControlMaster the user started with the system ssh carries the login:
+// Davish attaches to its socket and never authenticates itself (#240).
+func TestConnectThroughControlMaster(t *testing.T) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip("no ssh on PATH")
+	}
+	dir, err := os.MkdirTemp("", "dvmux") // short path: unix socket paths are limited
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "m")
+
+	master := exec.Command("ssh", "-M", "-S", sock, "-fN", //nolint:gosec // fixed ssh arguments against the test sshd
+		"-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile="+os.DevNull,
+		"-o", "IdentitiesOnly=yes", "-i", testsshd.KeyPath(),
+		"-p", strconv.Itoa(testsshd.Port), testsshd.User+"@"+testsshd.Host)
+	if out, err := master.CombinedOutput(); err != nil {
+		t.Skipf("cannot start a ControlMaster here: %v: %s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("ssh", "-S", sock, "-O", "exit", "x").Run() }) //nolint:gosec // fixed ssh arguments against the test sshd
+
+	srv := testServer()
+	srv.Auth = store.AuthAgent // would find no key: the socket must be what logs in
+	srv.KeyPath = ""
+	srv.ControlPath = sock
+	e := setup(t, srv, conn.Options{})
+	t.Setenv("SSH_AUTH_SOCK", "")
+	t.Setenv("HOME", t.TempDir()) // no default keys either
+	if err := e.m.Connect(context.Background(), e.id); err != nil {
+		t.Fatalf("connect through control socket: %v", err)
+	}
+	if got := strings.TrimSpace(run(t, e.m, e.id, "echo mux-ok")); got != "mux-ok" {
+		t.Fatalf("command output = %q", got)
+	}
+	if len(e.rec.prompts()) != 0 {
+		t.Fatal("Davish asked about a host key; OpenSSH owns that check here")
+	}
+
+	// A master that is gone is an error about the socket, not a hang.
+	_ = exec.Command("ssh", "-S", sock, "-O", "exit", "x").Run() //nolint:gosec // fixed ssh arguments against the test sshd
+	e.m.Disconnect(e.id)
+	if err := e.m.Connect(context.Background(), e.id); code(err) != apperr.ConnControlSocket {
+		t.Fatalf("master gone: err = %v; want CONN_CONTROL_SOCKET", err)
+	}
+}
+
+// Through a control socket, OpenSSH's mux proxy does not forward the
+// keepalive@openssh.com request and drops the connection that sent it, so
+// Davish saw "connection lost" about one keepalive interval after
+// attaching, every time (#301). The master looks after the server's
+// liveness (ServerAliveInterval); a master that dies closes the socket.
+func TestControlSocketIsNotDroppedByKeepalives(t *testing.T) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip("no ssh on PATH")
+	}
+	dir, err := os.MkdirTemp("", "dvmux") // short path: unix socket paths are limited
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "m")
+
+	master := exec.Command("ssh", "-M", "-S", sock, "-fN", //nolint:gosec // fixed ssh arguments against the test sshd
+		"-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile="+os.DevNull,
+		"-o", "IdentitiesOnly=yes", "-i", testsshd.KeyPath(),
+		"-p", strconv.Itoa(testsshd.Port), testsshd.User+"@"+testsshd.Host)
+	if out, err := master.CombinedOutput(); err != nil {
+		t.Skipf("cannot start a ControlMaster here: %v: %s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("ssh", "-S", sock, "-O", "exit", "x").Run() }) //nolint:gosec // fixed ssh arguments against the test sshd
+
+	srv := testServer()
+	srv.Auth = store.AuthAgent
+	srv.KeyPath = ""
+	srv.ControlPath = sock
+	e := setup(t, srv, conn.Options{KeepaliveInterval: 300 * time.Millisecond, KeepaliveMisses: 2})
+	t.Setenv("SSH_AUTH_SOCK", "")
+	t.Setenv("HOME", t.TempDir())
+	if err := e.m.Connect(context.Background(), e.id); err != nil {
+		t.Fatalf("connect through control socket: %v", err)
+	}
+
+	// Several keepalive intervals, and then some.
+	time.Sleep(2500 * time.Millisecond)
+	if e.rec.sawState(conn.StateReconnecting) {
+		t.Fatal("the connection through a control socket was dropped by a keepalive")
+	}
+	if got := strings.TrimSpace(run(t, e.m, e.id, "echo still-here")); got != "still-here" {
+		t.Fatalf("command output = %q", got)
+	}
+
+	// A master that goes away is still noticed: its socket closes.
+	_ = exec.Command("ssh", "-S", sock, "-O", "exit", "x").Run() //nolint:gosec // fixed ssh arguments against the test sshd
+	deadline := time.Now().Add(5 * time.Second)
+	for !e.rec.sawState(conn.StateReconnecting) && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !e.rec.sawState(conn.StateReconnecting) {
+		t.Fatal("a master that exited was not noticed")
 	}
 }

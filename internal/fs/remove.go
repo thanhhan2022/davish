@@ -2,9 +2,12 @@ package fs
 
 import (
 	"context"
+	"errors"
+	"os"
 	"strings"
 
 	"davish/internal/apperr"
+	"davish/internal/audit"
 	"davish/internal/shellx"
 )
 
@@ -17,7 +20,7 @@ type RemovePlan struct {
 	// Command is exactly what Remove runs on the server.
 	Command string `json:"command"`
 	// Sudo is the same command with sudo, for a terminal when the server
-	// refuses for lack of rights (docs/SECURITY.md).
+	// refuses for lack of rights (.claude/docs/SECURITY.md).
 	Sudo string `json:"sudo"`
 }
 
@@ -42,10 +45,28 @@ func (s *Service) PlanRemove(_ context.Context, serverID, p string) (RemovePlan,
 	if e.Kind == KindDir {
 		// A link is removed itself, never what it points to.
 		children, err := sc.ReadDir(p)
-		if err != nil {
+		switch {
+		case errors.Is(err, os.ErrPermission):
+			// Unreadable, so maybe full: removed with -r, after the user
+			// typed its name, as root if the server refuses.
+			plan.NonEmpty = true
+		case err != nil:
 			return RemovePlan{}, mapErr("remove", err)
+		default:
+			plan.NonEmpty = len(children) > 0
 		}
-		plan.NonEmpty = len(children) > 0
+	}
+	if s.sftpOnly(serverID) {
+		// A folder with anything in it is refused. Deleting it would walk
+		// names, and a name can be swapped for a link between the check and
+		// the remove. Files and empty folders are one SFTP call.
+		if plan.NonEmpty {
+			return RemovePlan{}, apperr.New(apperr.SFTPDirNotEmpty, "a folder that is not empty cannot be deleted over SFTP")
+		}
+		// There is no shell to run rm. The line is what the dialog shows
+		// and what Remove checks; it is carried out with SFTP, not exec.
+		plan.Command = sftpRemoveLine(e.Kind, p)
+		return plan, nil
 	}
 	cmd := removeCommand(e.Kind, plan.NonEmpty, p)
 	plan.Command = cmd.String()
@@ -76,7 +97,15 @@ func (s *Service) Remove(ctx context.Context, serverID, p, command string) error
 		return apperr.New(apperr.FSStale, "path changed since the delete was confirmed")
 	}
 	s.log.Info("remove", "server", serverID, "app", "files", "op", "remove")
-	return s.shell(ctx, serverID, command)
+	if s.sftpOnly(serverID) {
+		return s.removeOverSFTP(serverID, plan)
+	}
+	err = s.shell(ctx, serverID, command)
+	if codeOf(err) == apperr.FSPermissionDenied && s.root != nil {
+		// The same confirmed command again, as root (ADR 0018).
+		return s.removeAsRoot(ctx, serverID, p, command)
+	}
+	return err
 }
 
 // shell runs command through the audit runner and maps a failure to an
@@ -86,6 +115,11 @@ func (s *Service) shell(ctx context.Context, serverID, command string) error {
 	if err != nil {
 		return err
 	}
+	return exitError(res)
+}
+
+// exitError maps a failed file command to an error code from its stderr.
+func exitError(res audit.Result) error {
 	if res.Exit == 0 {
 		return nil
 	}
@@ -100,4 +134,37 @@ func (s *Service) shell(ctx context.Context, serverID, command string) error {
 		return apperr.New(apperr.NotFound, "no such file or directory")
 	}
 	return apperr.New(apperr.Internal, "command failed")
+}
+
+// sftpRemoveLine is what the delete dialog shows for an SFTP-only server.
+// It is not a shell command: Remove carries it out with the SFTP subsystem.
+func sftpRemoveLine(kind string, p string) string {
+	q := shellx.Quote(p)
+	if kind != KindDir {
+		return "sftp remove " + q
+	}
+	return "sftp rmdir " + q
+}
+
+// removeOverSFTP deletes plan.Path without a shell. Only a file, a link,
+// or an empty directory: one call, on the name that was opened, so a name
+// swapped for a link cannot be walked into. A link is removed as a name.
+func (s *Service) removeOverSFTP(serverID string, plan RemovePlan) error {
+	sc, err := s.conns.SFTP(serverID)
+	if err != nil {
+		return err
+	}
+	if plan.NonEmpty {
+		return apperr.New(apperr.SFTPDirNotEmpty, "a folder that is not empty cannot be deleted over SFTP")
+	}
+	if plan.Kind != KindDir {
+		if err := sc.Remove(plan.Path); err != nil {
+			return mapErr("remove", err)
+		}
+		return nil
+	}
+	if err := sc.RemoveDirectory(plan.Path); err != nil {
+		return mapErr("remove", err)
+	}
+	return nil
 }

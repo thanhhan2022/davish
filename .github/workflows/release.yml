@@ -11,7 +11,20 @@ permissions:
   contents: read
 
 jobs:
+  # The app reads its version from wails.json and its notes come from
+  # CHANGELOG.md, both at the tagged commit. A tag put on a commit without
+  # them ships an app that keeps asking to update (v1.4.0, v1.5.1).
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches this commit
+        run: scripts/check-release.sh "${GITHUB_REF_NAME#v}"
+
   build:
+    needs: check
     strategy:
       fail-fast: true
       matrix:
@@ -20,33 +33,43 @@ jobs:
             target: macos-universal
           - os: windows-latest
             target: windows-amd64
-          - os: ubuntu-latest
+            arch: amd64
+          # Built on the x64 runner: Wails on Windows needs no cgo, so Go
+          # cross-compiles it, and NSIS makes an ARM64-only installer (#294).
+          - os: windows-latest
+            target: windows-arm64
+            arch: arm64
+          - os: ubuntu-24.04
             target: linux-amd64
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
 
+      # No build cache: what ships is built from source only, never from
+      # objects another workflow may have left in the cache.
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false
 
       - uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version: 26.15.1
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
       - name: Linux build deps
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+        # Cached .debs, and a retry when a mirror crawls (.github/actions/linux-deps).
+        timeout-minutes: 20
+        uses: ./.github/actions/linux-deps
 
       - name: Install Wails
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.0
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
 
       - name: Install frontend deps
         run: make frontend-install
@@ -63,7 +86,7 @@ jobs:
           case "$RUNNER_OS" in
             macOS) wails build -platform darwin/universal -trimpath ;;
             Linux) wails build -tags webkit2_41 -trimpath ;;
-            *) wails build -trimpath -nsis ;;
+            *) wails build -trimpath -nsis -platform "windows/${{ matrix.arch }}" ;;
           esac
 
       # An installer (.pkg on macOS, .exe on Windows) plus a portable
@@ -80,9 +103,15 @@ jobs:
                 --version "${GITHUB_REF_NAME#v}" \
                 "dist/$name.pkg"
               ditto -c -k --keepParent build/bin/Davish.app "dist/$name.zip" ;;
-            Linux) tar -C build/bin -czf "dist/$name.tar.gz" Davish ;;
+            Linux)
+              # The binary, its icon and a script that adds it to the application
+              # menu: Wayland takes a window's icon from a desktop entry (#305).
+              # The same script packs the CI artifact.
+              scripts/package-linux.sh "dist/$name.tar.gz"
+              # The same build as a .deb: apt pulls GTK and WebKitGTK in.
+              scripts/package-deb.sh "${GITHUB_REF_NAME#v}" "dist/$name.deb" ;;
             *)
-              cp build/bin/Davish-amd64-installer.exe "dist/$name-setup.exe"
+              cp "build/bin/Davish-${{ matrix.arch }}-installer.exe" "dist/$name-setup.exe"
               (cd build/bin && 7z a "../../dist/$name.zip" Davish.exe) ;;
           esac
           ls -la dist
@@ -92,9 +121,102 @@ jobs:
           name: ${{ matrix.target }}
           path: dist/*
 
+  # The phone app (ADR 0050), built unsigned here; the release job signs it,
+  # since only that job can read the key.
+  android:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # Pinned: F-Droid builds the same tag with this Node (fdroiddata,
+      # metadata/app.davish.mobile.yml) and publishes our APK only when the two
+      # are the same byte for byte. Raise both together.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.15.1
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            mobile/package-lock.json
+
+      # The runner image has the Android SDK, JDK 17 and 21, and this NDK;
+      # sdkmanager fetches it should a later image drop it. F-Droid builds
+      # with the same one (ndk in its metadata): raise them together.
+      - name: Build the unsigned APKs
+        env:
+          NDK: 30.0.16248370
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK"
+          [ -d "$ANDROID_NDK_HOME" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK" > /dev/null
+          (cd frontend && npm ci)
+          (cd mobile && npm ci)
+          mkdir -p apk
+          JAVA_HOME="$JAVA_HOME_17_X64" scripts/mobile-core.sh
+          (cd mobile && JAVA_HOME="$JAVA_HOME_21_X64" npm run apk:release)
+          cp mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk apk/
+          # The one for F-Droid, without Davish's own updates. F-Droid builds
+          # it too and publishes ours only when the two are the same.
+          DAVISH_STORE=fdroid JAVA_HOME="$JAVA_HOME_17_X64" scripts/mobile-core.sh
+          (cd mobile && JAVA_HOME="$JAVA_HOME_21_X64" npm run apk:fdroid)
+          cp mobile/android/app/build/outputs/apk/fdroid/app-fdroid-unsigned.apk apk/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-unsigned
+          path: apk/*
+
+  # The iOS app, unsigned (ADR 0050): Apple lets an app onto an iPhone only
+  # when signed, and the project has no Apple Developer account yet. A
+  # sideloading tool signs it with the user's own Apple ID; or they build it
+  # in Xcode (mobile/README.md).
+  ios:
+    needs: check
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.15.1
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            mobile/package-lock.json
+
+      - name: Build the unsigned IPA
+        run: |
+          scripts/mobile-core.sh ios
+          (cd frontend && npm ci)
+          cd mobile
+          npm ci
+          npm run ios
+          mkdir -p ../dist
+          ../scripts/build-ios.sh "../dist/Davish-${GITHUB_REF_NAME}-ios-unsigned.ipa"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned
+          path: dist/*
+
   release:
-    needs: build
-    runs-on: ubuntu-latest
+    needs: [build, android, ios]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # The update signing key lives only in this environment, which is limited
+    # to v* tags and waits for the maintainer's approval, so no other branch,
+    # tag or workflow can read it.
+    environment: release
     permissions:
       contents: write
     steps:
@@ -105,12 +227,39 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # Signed with the project's Android key (scripts/android-keystore.sh),
+      # before the checksums so SHA256SUMS covers the APK too. Without the
+      # key the release goes out without an APK rather than not at all: the
+      # desktop builds do not depend on it.
+      - name: Sign the APK
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -o pipefail
+          # The unsigned builds came down with the others: they are never published.
+          mkdir -p apk
+          mv dist/app-release-unsigned.apk dist/app-fdroid-unsigned.apk apk/
+          if [ -z "$ANDROID_KEYSTORE_B64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            echo "::warning::no Android signing key in the release environment; no APK in this release"
+            exit 0
+          fi
+          export ANDROID_KEYSTORE="$RUNNER_TEMP/android.jks"
+          trap 'rm -f "$ANDROID_KEYSTORE"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$ANDROID_KEYSTORE"
+          scripts/sign-apk.sh apk/app-release-unsigned.apk "dist/Davish-${GITHUB_REF_NAME}-android.apk" \
+            | sed -n 's/.*SHA-256 digest: //p' | head -1 > apk/cert.txt
+          scripts/sign-apk.sh apk/app-fdroid-unsigned.apk "dist/Davish-${GITHUB_REF_NAME}-fdroid.apk"
+
+      # No build cache here: the signing step runs Go with the key in its
+      # environment, so it builds from source only.
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false
 
       # The checksum list, signed with the key the in-app updater trusts
-      # (docs/adr/0009-self-update.md). No key, no release: an unsigned one
+      # (.claude/docs/adr/0009-self-update.md). No key, no release: an unsigned one
       # would leave users on the manual download.
       - name: Checksums and signature
         env:
@@ -120,17 +269,37 @@ jobs:
           (cd dist && sha256sum * > SHA256SUMS.txt)
           go run ./cmd/updatesign sign dist/SHA256SUMS.txt
 
-      # The section of CHANGELOG.md for this version, without its heading.
+      # The section of each changelog for this version, without its heading:
+      # English first, then Vietnamese folded after a marker the update
+      # dialog splits on (frontend/src/lib/shell/releaseNotes.ts).
       - name: Release notes
         run: |
           version="${GITHUB_REF_NAME#v}"
-          awk -v v="$version" '
-            $0 ~ "^## \\[" v "\\]" { on = 1; next }
-            on && /^## \[/ { exit }
-            on && /^\[[^]]+\]: / { exit }
-            on { print }
-          ' CHANGELOG.md > notes.md
+          section() {
+            awk -v v="$version" '
+              $0 ~ "^## \\[" v "\\]" { on = 1; next }
+              on && /^## \[/ { exit }
+              on && /^\[[^]]+\]: / { exit }
+              on { print }
+            ' "$1"
+          }
+          section CHANGELOG.en.md > en.md
+          section CHANGELOG.md > vi.md
+          if [ -s en.md ]; then
+            cat en.md > notes.md
+            if [ -s vi.md ]; then
+              printf '\n<!-- davish:vi -->\n<details><summary>Tiếng Việt</summary>\n\n' >> notes.md
+              cat vi.md >> notes.md
+              printf '\n</details>\n' >> notes.md
+            fi
+          else
+            cat vi.md > notes.md
+          fi
           test -s notes.md || echo "Davish ${GITHUB_REF_NAME}" > notes.md
+          # The APK's certificate, for README's "check it is ours".
+          if [ -s apk/cert.txt ]; then
+            printf '\nAndroid APK signing certificate SHA-256: `%s`\n' "$(cat apk/cert.txt)" >> notes.md
+          fi
           cat notes.md
 
       - name: Publish
@@ -141,3 +310,114 @@ jobs:
             --title "Davish ${GITHUB_REF_NAME}" \
             --notes-file notes.md \
             --verify-tag
+
+  # Points the Homebrew tap, the Scoop bucket and the F-Droid repo at this
+  # release. It runs after
+  # the release is public, so a failure here never holds the release back; run
+  # the job again, or scripts/write-manifests.sh by hand, to catch up.
+  manifests:
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update the tap and the bucket
+        env:
+          # A fine-grained token with Contents: write on the two repos below
+          # and on daeviz/fdroid-davish (the next step).
+          # GITHUB_TOKEN cannot write to another organization.
+          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning::secret TAP_TOKEN is missing; the tap and the bucket stay on the previous version"
+            exit 0
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          gh release download "$GITHUB_REF_NAME" -p SHA256SUMS.txt
+          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/daeviz/homebrew-davish.git" tap
+          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/daeviz/scoop-davish.git" bucket
+          scripts/write-manifests.sh "$version" SHA256SUMS.txt tap bucket
+          for repo in tap bucket; do
+            (
+              cd "$repo"
+              git config user.name "github-actions[bot]"
+              # The bot's own address: a bare noreply@users.noreply.github.com belongs
+              # to a stranger's account, which then shows as the commit author.
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add -A
+              git diff --cached --quiet || { git commit -m "davish $version" && git push; }
+            )
+          done
+
+      # daeviz/fdroid-davish downloads the signed APK from the release and
+      # publishes its own index. It also looks once a day, so a request that
+      # fails only delays it.
+      - name: Ask the F-Droid repo to publish
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::secret TAP_TOKEN is missing; the F-Droid repo picks this release up on its daily check"
+            exit 0
+          fi
+          gh api repos/daeviz/fdroid-davish/dispatches -f event_type=release ||
+            echo "::warning::TAP_TOKEN cannot reach daeviz/fdroid-davish; it picks this release up on its daily check"
+
+  # Paused until the first submission (microsoft/winget-pkgs#499661, made by
+  # winget-new.yml) is merged: until Daeviz.Davish exists there, komac update
+  # fails and turns every release run red. Uncomment this job then.
+  #
+  # # winget keeps every package in microsoft/winget-pkgs, so a new version is a
+  # # pull request there, opened from the token owner's fork. This only updates
+  # # a package that exists; the first version goes in through winget-new.yml.
+  # winget:
+  #   needs: release
+  #   runs-on: ubuntu-24.04
+  #   timeout-minutes: 15
+  #   steps:
+  #     - name: Check the token
+  #       id: token
+  #       env:
+  #         # A classic token with public_repo, from the account that owns the
+  #         # winget-pkgs fork (the repository owner by default).
+  #         WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+  #       run: |
+  #         if [ -z "$WINGET_TOKEN" ]; then
+  #           echo "::warning::secret WINGET_TOKEN is missing; winget stays on the previous version"
+  #           echo "ok=false" >> "$GITHUB_OUTPUT"
+  #         else
+  #           echo "ok=true" >> "$GITHUB_OUTPUT"
+  #         fi
+  #
+  #     # Komac (what winget-releaser ran) at a fixed release, checked against
+  #     # its checksum before the token reaches it. The action fetched
+  #     # cargo-binstall from a branch and the newest komac on every run.
+  #     - name: Install komac
+  #       if: steps.token.outputs.ok == 'true'
+  #       env:
+  #         KOMAC_VERSION: 2.17.2
+  #         KOMAC_SHA256: b03b020eec98acfb0b53e284a6e21815b884be33de6785b97e7a120f0e748966
+  #       run: |
+  #         file="komac-$KOMAC_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+  #         curl -fsSL -o "$RUNNER_TEMP/$file" \
+  #           "https://github.com/russellbanks/Komac/releases/download/v$KOMAC_VERSION/$file"
+  #         echo "$KOMAC_SHA256  $RUNNER_TEMP/$file" | sha256sum -c -
+  #         mkdir -p "$RUNNER_TEMP/komac"
+  #         tar -xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/komac" komac
+  #         echo "$RUNNER_TEMP/komac" >> "$GITHUB_PATH"
+  #
+  #     - name: Open the winget-pkgs pull request
+  #       if: steps.token.outputs.ok == 'true'
+  #       env:
+  #         GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+  #         REPO: ${{ github.repository }}
+  #       run: |
+  #         version="${GITHUB_REF_NAME#v}"
+  #         komac update Daeviz.Davish \
+  #           --version "$version" \
+  #           --urls "https://github.com/$REPO/releases/download/$GITHUB_REF_NAME/Davish-$GITHUB_REF_NAME-windows-amd64-setup.exe" \
+  #           --release-notes-url "https://github.com/$REPO/releases/tag/$GITHUB_REF_NAME" \
+  #           --submit

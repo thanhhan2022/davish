@@ -94,7 +94,7 @@
   {:else}
     {#if error}<p class="error"><Icon name="warning" size={13} /> {error}</p>{/if}
     <div class="scroll">
-      <table class="mon-table">
+      <table class="mon-table mon-procs">
         <thead>
           <tr>
             {#each columns as c (c.key)}
@@ -198,7 +198,11 @@
     top: 0;
     z-index: 1;
     padding: 0;
-    background: var(--content-bg);
+    /* --content-bg is 90% opaque: two layers keep the rows scrolling under the
+       header from showing through (as in Docker and Database). */
+    background:
+      linear-gradient(var(--content-bg), var(--content-bg)),
+      linear-gradient(var(--content-bg), var(--content-bg));
   }
 
   .sort {
@@ -245,5 +249,76 @@
   .none {
     text-align: center;
     color: var(--fg-subtle);
+  }
+
+  /* A narrow phone keeps the name, CPU and memory: PID, user, threads and
+     age (columns 1, 3, 6, 7 of columns above) left the name a few letters. */
+  :global([data-phone]:not([data-wide]))
+    .mon-procs
+    :is(th, td):is(:nth-child(1), :nth-child(3), :nth-child(6), :nth-child(7)) {
+    display: none;
+  }
+
+  /* And draws each process as a card, as a phone's own process lists do:
+     the name, then the full command under it, CPU and memory on the right.
+     The header row stays as the sort buttons. */
+  :global([data-phone]:not([data-wide])) .mon-procs,
+  :global([data-phone]:not([data-wide])) .mon-procs :is(thead, tbody) {
+    display: block;
+  }
+
+  :global([data-phone]:not([data-wide])) .mon-procs thead tr {
+    display: flex;
+    gap: 4px;
+    padding: 4px 12px 8px;
+  }
+
+  :global([data-phone]:not([data-wide])) .mon-procs th {
+    border: 0;
+    padding: 0;
+  }
+
+  :global([data-phone]:not([data-wide])) .mon-procs th.wide {
+    flex: 1;
+  }
+
+  :global([data-phone]:not([data-wide])) .mon-procs tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    column-gap: 14px;
+    align-items: center;
+    margin: 0 10px 8px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--fill-soft);
+  }
+
+  :global([data-phone]:not([data-wide])) .mon-procs td {
+    height: auto;
+    padding: 0;
+    background: none;
+    border-radius: 0;
+  }
+
+  :global([data-phone]:not([data-wide])) .mon-procs .cmd {
+    max-width: none;
+    width: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  :global([data-phone]:not([data-wide])) .mon-procs .cmd > * {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  :global([data-phone]:not([data-wide])) .mon-procs .name {
+    margin: 0;
+    font-weight: 600;
+  }
+
+  :global([data-phone]:not([data-wide])) .mon-procs .cmd .muted {
+    font-size: var(--text-xs);
   }
 </style>

@@ -3,9 +3,7 @@ package nginx
 import (
 	"context"
 	"io"
-	"os"
 	"path"
-	"sort"
 	"strings"
 
 	"github.com/pkg/sftp"
@@ -62,13 +60,23 @@ type Site struct {
 	Certs      []Cert   `json:"certs"`
 	// Error is set when the file could not be read.
 	Error string `json:"error,omitempty"`
+	// HostPath is where the file of nginx in a container lives on the
+	// server, when a mount puts it there: it is edited there. Empty for a
+	// file only in the container, shown read-only.
+	HostPath string `json:"hostPath,omitempty"`
+	// FileMount is set when HostPath is mounted on its own: a save that
+	// writes a new file, as the Editor's does, reaches the container only
+	// once it restarts.
+	FileMount bool `json:"fileMount,omitempty"`
 }
 
 // Service manages nginx on each server.
 type Service struct {
-	run   Runner
-	conns Conns
-	certs *certWatch
+	run    Runner
+	conns  Conns
+	certs  *certWatch
+	root   Root
+	engine Engine
 }
 
 // New creates the service.
@@ -86,54 +94,56 @@ func (s *Service) List(_ context.Context, serverID string) ([]Site, error) {
 	if _, err := sc.Stat("/etc/nginx"); err != nil {
 		return nil, apperr.New(apperr.CmdMissing, "nginx is not installed on the server")
 	}
-	sites := map[string]*Site{}
-	for _, name := range dirNames(sc, DirAvailable) {
-		sites[name] = &Site{Name: name, Path: path.Join(DirAvailable, name), Kind: KindSite, Toggleable: true}
-	}
-	for _, name := range dirNames(sc, DirEnabled) {
-		p := path.Join(DirEnabled, name)
-		fi, err := sc.Lstat(p)
-		if err != nil {
-			continue
-		}
-		site := sites[name]
-		if fi.Mode()&os.ModeSymlink != 0 {
-			target, err := sc.ReadLink(p)
-			if err == nil && site != nil && resolve(DirEnabled, target) == site.Path {
-				site.Enabled = true
-				continue
-			}
-			// A link to somewhere else: shown as its own site, read
-			// through the link.
-		}
-		sites["enabled:"+name] = &Site{Name: name, Path: p, Kind: KindSite, Enabled: true}
-	}
-	for _, name := range dirNames(sc, DirConfD) {
-		if strings.HasSuffix(name, ".conf") {
-			sites["conf:"+name] = &Site{Name: name, Path: path.Join(DirConfD, name), Kind: KindConf, Enabled: true}
-		}
-	}
+	return s.withCerts(sc, serverID, listSites(sftpFS{sc})), nil
+}
 
-	out := make([]Site, 0, len(sites))
-	for _, site := range sites {
-		site.Servers, site.Upstreams, site.Certs = []Server{}, []string{}, []Cert{}
-		if text, err := readFile(sc, site.Path); err != nil {
-			site.Error = "unreadable"
-		} else {
-			p := Parse(text)
-			site.Servers, site.Upstreams = p.Servers, p.Upstreams
-		}
-		if site.Enabled {
-			site.Certs = s.certs.check(sc, serverID, site.Servers)
-		}
-		out = append(out, *site)
+// withCerts reads the certificates of the enabled sites in out.
+func (s *Service) withCerts(sc *sftp.Client, serverID string, out []Site) []Site {
+	read := func(p string) ([]byte, error) {
+		text, err := readFile(sc, p)
+		return []byte(text), err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Name != out[j].Name {
-			return out[i].Name < out[j].Name
+	for i := range out {
+		if out[i].Enabled {
+			out[i].Certs = s.certs.check(read, serverID, out[i].Servers)
 		}
-		return out[i].Path < out[j].Path
-	})
+	}
+	return out
+}
+
+func exists(sc *sftp.Client, p string) bool {
+	_, err := sc.Stat(p)
+	return err == nil
+}
+
+// Web servers Kinds can find.
+const (
+	WebNginx     = "nginx"
+	WebApache    = "apache"
+	WebCaddy     = "caddy"
+	WebLiteSpeed = "litespeed"
+)
+
+// Kinds returns the web servers whose config is on the server, in a fixed
+// order: nginx, Apache, Caddy, OpenLiteSpeed. It only looks for their folders.
+func (s *Service) Kinds(_ context.Context, serverID string) ([]string, error) {
+	sc, err := s.conns.SFTP(serverID)
+	if err != nil {
+		return nil, err
+	}
+	out := []string{}
+	if exists(sc, "/etc/nginx") {
+		out = append(out, WebNginx)
+	}
+	if exists(sc, ApacheDebian) || exists(sc, ApacheRHEL) {
+		out = append(out, WebApache)
+	}
+	if exists(sc, Caddyfile) {
+		out = append(out, WebCaddy)
+	}
+	if exists(sc, LiteSpeedConfig) {
+		out = append(out, WebLiteSpeed)
+	}
 	return out, nil
 }
 

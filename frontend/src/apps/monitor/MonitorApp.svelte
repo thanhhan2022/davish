@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { platformName } from '../registry'
   import { formatPct, formatRate } from '../../lib/format'
   import { t } from '../../lib/i18n'
   import { metrics, type Series } from '../../lib/stores/metrics.svelte'
@@ -13,7 +14,6 @@
   import DiskView from './DiskView.svelte'
   import Empty from '../../lib/ui/Empty.svelte'
   import GpuView from './GpuView.svelte'
-  import InfoView from './InfoView.svelte'
   import MemoryView from './MemoryView.svelte'
   import NetworkView from './NetworkView.svelte'
   import OverviewView from './OverviewView.svelte'
@@ -43,7 +43,10 @@
   const live = $derived(metrics.byServer[win.serverID])
   const data = $derived(frozen ?? live)
   const m = $derived(data?.latest)
-  const charts = $derived(section !== 'processes' && section !== 'info')
+  /** Why there are no readings, when the server cannot give any. */
+  const status = $derived(metrics.statusOf(win.serverID))
+  const windows = $derived(servers.platformOf(win.serverID) === 'windows')
+  const charts = $derived(section !== 'processes')
 
   function togglePause() {
     frozen = frozen ? null : (live ?? null)
@@ -77,7 +80,6 @@
         { id: 'network', icon: 'network', value: m && formatRate(m.rxBps + m.txBps) },
       ],
     },
-    { label: t.monitor.system, items: [{ id: 'info', icon: 'info' }] },
   ])
 </script>
 
@@ -92,6 +94,8 @@
             class="item"
             class:active={section === it.id}
             aria-current={section === it.id ? 'page' : undefined}
+            aria-label={sectionLabels[it.id]}
+            title={sectionLabels[it.id]}
             onclick={() => (section = it.id)}
           >
             <Icon name={it.icon} size={16} />
@@ -122,7 +126,7 @@
         </div>
       {/if}
       <button
-        class="pause"
+        class="pause tool"
         aria-pressed={frozen !== null}
         aria-label={frozen ? t.monitor.resume : t.monitor.pause}
         title={frozen ? t.monitor.resume : t.monitor.pause}
@@ -136,22 +140,35 @@
     <div class="content" class:fill={section === 'processes'}>
       {#if !connected && !frozen}
         <Empty icon="server" title={t.monitor.offline} hint={t.monitor.offlineHint} />
+      {:else if status && !data}
+        {#if status.state === 'unsupported'}
+          <Empty
+            icon="server"
+            title={t.monitor.unsupported(platformName[status.os])}
+            hint={t.monitor.unsupportedHint}
+          />
+        {:else}
+          <Empty icon="server" title={t.monitor.noReadings} hint={t.monitor.noReadingsHint} />
+        {/if}
       {:else if section === 'processes'}
-        <ProcessesView serverID={win.serverID} paused={frozen !== null} />
+        <ProcessesView serverID={win.serverID} paused={frozen !== null || !ctx.showing} />
       {:else if !data}
         <Empty icon="monitor" title={t.monitor.waiting} />
-      {:else if section === 'info'}
-        <InfoView serverID={win.serverID} latest={data.latest} />
       {:else}
-        {@const props = { data, range: RANGES[range], rangeLabel: t.monitor.ranges[range] }}
+        {@const props = {
+          data,
+          range: RANGES[range],
+          rangeLabel: t.monitor.ranges[range],
+          windows,
+        }}
         {#if section === 'overview'}
-          <OverviewView {...props} open={(s) => (section = s)} />
+          <OverviewView {...props} serverID={win.serverID} open={(s) => (section = s)} />
         {:else if section === 'cpu'}
           <CpuView {...props} />
         {:else if section === 'memory'}
           <MemoryView {...props} />
         {:else if section === 'gpu'}
-          <GpuView {...props} />
+          <GpuView {...props} serverID={win.serverID} paused={frozen !== null || !ctx.showing} />
         {:else if section === 'disk'}
           <DiskView {...props} />
         {:else if section === 'network'}
@@ -259,10 +276,13 @@
   }
 
   .title {
+    min-width: 0;
     margin: 0;
     font-size: var(--text-lg);
     font-weight: 600;
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .paused {
@@ -278,6 +298,7 @@
   }
 
   .segmented {
+    flex-shrink: 0;
     display: flex;
     padding: 2px;
     border-radius: 8px;
@@ -337,5 +358,75 @@
   /* The process table scrolls by itself under a fixed search bar. */
   .content.fill {
     overflow: hidden;
+  }
+
+  /* Narrow window: the sidebar becomes a rail of icons; the toolbar keeps the range and pause. */
+  @container window (max-width: 560px) {
+    .sidebar {
+      width: var(--sidebar-rail-w);
+    }
+
+    .group,
+    .label,
+    .value {
+      display: none;
+    }
+
+    .item {
+      justify-content: center;
+    }
+
+    .toolbar {
+      padding-left: 12px;
+    }
+  }
+
+  /* A narrow phone: the sections become a row of chips above the content,
+     as the lists' filters do (FilterShell), instead of a column that took
+     half the screen. The chip names the section, so the heading goes. */
+  :global([data-phone]:not([data-wide])) .monitor {
+    flex-direction: column;
+  }
+
+  :global([data-phone]:not([data-wide])) .sidebar {
+    width: auto;
+  }
+
+  :global([data-phone]:not([data-wide])) .sidebar :global(.titlebar),
+  :global([data-phone]:not([data-wide])) .group,
+  :global([data-phone]:not([data-wide])) .title {
+    display: none;
+  }
+
+  :global([data-phone]:not([data-wide])) .items {
+    flex-direction: row;
+    gap: 6px;
+    padding: 6px 12px 8px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  :global([data-phone]:not([data-wide])) .items::-webkit-scrollbar {
+    display: none;
+  }
+
+  :global([data-phone]:not([data-wide])) .item {
+    flex: none;
+    padding: 7px 12px;
+    border-radius: 999px;
+    background: var(--fill-soft);
+  }
+
+  :global([data-phone]:not([data-wide])) .item.active {
+    background: var(--sidebar-active);
+  }
+
+  :global([data-phone]:not([data-wide])) .main {
+    border-left: 0;
+  }
+
+  :global([data-phone]:not([data-wide])) .toolbar {
+    padding: 0 8px 0 12px;
   }
 </style>

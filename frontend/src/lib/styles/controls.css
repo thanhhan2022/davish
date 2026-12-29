@@ -28,6 +28,81 @@
   color: var(--fg-on-accent);
 }
 
+/* A compact outlined button for the actions in a side panel, where the
+   filled dialog buttons are too heavy. */
+.btn-sm {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border: 0;
+  border-radius: var(--control-radius);
+  background: none;
+  box-shadow: inset 0 0 0 1px var(--divider);
+  color: var(--fg);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.btn-sm:hover:not(:disabled) {
+  background: var(--row-hover);
+  filter: none;
+}
+
+.btn-sm:disabled {
+  opacity: 0.5;
+}
+
+.btn-sm.btn-primary {
+  background: var(--accent);
+  box-shadow: none;
+  color: var(--fg-on-accent);
+}
+
+.btn-sm.btn-primary:hover:not(:disabled) {
+  background: var(--accent);
+  filter: brightness(0.95);
+}
+
+/* Small buttons joined under one outline, split by thin lines. */
+.btn-group {
+  display: inline-flex;
+  border-radius: var(--control-radius);
+  box-shadow: inset 0 0 0 1px var(--divider);
+}
+
+.btn-group > .btn-sm {
+  box-shadow: none;
+  border-radius: 0;
+}
+
+.btn-group > .btn-sm:first-child {
+  border-start-start-radius: var(--control-radius);
+  border-end-start-radius: var(--control-radius);
+}
+
+.btn-group > .btn-sm:last-child {
+  border-start-end-radius: var(--control-radius);
+  border-end-end-radius: var(--control-radius);
+}
+
+.btn-group > .btn-sm + .btn-sm {
+  border-inline-start: 1px solid var(--divider);
+}
+
+/* A count inside a small button, such as commits waiting to be pulled. */
+.btn-count {
+  min-width: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-xxs);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
 .field {
   display: flex;
   flex-direction: column;
@@ -58,6 +133,29 @@
 .input:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* WebKit draws a native select at a fixed compact height that ignores padding,
+   so it sits shorter than a text input beside it. Drawing it ourselves gives
+   it the input's height; the caret is two gradient triangles in the theme's
+   muted text colour. */
+select.input {
+  appearance: none;
+  padding-inline-end: 28px;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--fg-muted) 50%),
+    linear-gradient(135deg, var(--fg-muted) 50%, transparent 50%);
+  background-position:
+    right 15px center,
+    right 10px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+
+:root[dir='rtl'] select.input {
+  background-position:
+    left 10px center,
+    left 15px center;
 }
 
 .mono {
@@ -97,4 +195,125 @@ input[type='checkbox'].switch:checked {
 
 input[type='checkbox'].switch:checked::after {
   translate: 14px 0;
+}
+
+/* A finger needs bigger targets than a pointer: on a phone buttons and
+   fields grow towards the 44px touch target (the phone shell sets
+   data-phone; the desktop never has it). */
+:root[data-phone] .btn {
+  min-height: 40px;
+  padding: 8px 16px;
+}
+
+:root[data-phone] .btn-sm {
+  min-height: 32px;
+  padding: 5px 12px;
+}
+
+:root[data-phone] .input {
+  min-height: 40px;
+  padding: 8px 11px;
+}
+
+/* iOS zooms into a text field whose text is under 16px when it takes the
+   focus. The phone's viewport forbids zooming too, but a field never under
+   16px does not depend on that: the size Apple asks for. The doubled
+   attribute outweighs a component's own class rule. */
+:root[data-phone][data-phone]
+  :is(
+    input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file']),
+    textarea,
+    select
+  ) {
+  font-size: max(16px, 1em);
+}
+
+/* And switches the size of a phone's own (iOS 51×31, Android 52×32). */
+:root[data-phone] input[type='checkbox'].switch {
+  width: 46px;
+  height: 28px;
+  border-radius: 14px;
+}
+
+:root[data-phone] input[type='checkbox'].switch::after {
+  width: 24px;
+  height: 24px;
+}
+
+:root[data-phone] input[type='checkbox'].switch:checked::after {
+  translate: 18px 0;
+}
+
+/* One height for the controls a toolbar lines up on a phone: segmented
+   choices and search fields match the 40px buttons and fields above. */
+:root[data-phone] .segmented {
+  min-height: 40px;
+  align-items: stretch;
+}
+
+:root[data-phone] .segmented > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+:root[data-phone] .search {
+  min-height: 40px;
+}
+
+/* Icon buttons in a toolbar line up with it too: a 40px round target, the
+   icon centred, whichever app draws them. */
+:root[data-phone] .tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  border-radius: 50%;
+}
+
+/* A row of text with a button at its end, in any app: on a narrow phone
+   the text kept a few words a line beside the button. The text asks for
+   200px; when the row has not got them the button takes the next line,
+   at the end. Short text keeps one line. */
+:root[data-phone]:not([data-wide]) :is(.row, .note, .line):has(> .btn) {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+:root[data-phone]:not([data-wide]) :is(.row, .note, .line):has(> .btn) > :not(.btn) {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+:root[data-phone]:not([data-wide]) :is(.row, .note, .line):has(> .btn) > .btn {
+  margin-inline-start: auto;
+}
+
+/* The buttons at the foot of a dialog, in any app: three or four of them
+   side by side left each label two lines on a narrow phone ("Save and
+   connect"). They stack instead, each as wide as the dialog, the way
+   forward on top (the last button in the row) and the rest under it. */
+:root[data-phone]:not([data-wide])
+  :is(dialog, [role='dialog'])
+  :is(.footer, .actions, .acts, .foot):has(> .btn ~ .btn ~ .btn) {
+  flex-direction: column-reverse;
+  align-items: stretch;
+  flex-wrap: nowrap;
+}
+
+:root[data-phone]:not([data-wide])
+  :is(dialog, [role='dialog'])
+  :is(.footer, .actions, .acts, .foot):has(> .btn ~ .btn ~ .btn)
+  > .btn {
+  width: 100%;
+  margin: 0;
+}
+
+:root[data-phone]:not([data-wide])
+  :is(dialog, [role='dialog'])
+  :is(.footer, .actions, .acts, .foot):has(> .btn ~ .btn ~ .btn)
+  > .spacer {
+  display: none;
 }

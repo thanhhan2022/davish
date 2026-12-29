@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"strings"
@@ -15,7 +16,8 @@ func TestFindLineQuotesFolders(t *testing.T) {
 	for _, want := range []string{
 		`find "$HOME" /var/www /srv /opt '/srv/my site' '/x/it'\''s' '/x/$(reboot)' '/x/` + "`id`" + `' -mindepth 1`,
 		`-maxdepth 4`,
-		`| head -n 500; true`,
+		`| head -n 500 | while IFS= read -r g; do`,
+		`git config -f "$g/config" --get remote.origin.url`,
 	} {
 		if !strings.Contains(line, want) {
 			t.Errorf("line %q lacks %q", line, want)
@@ -54,10 +56,36 @@ func TestCheckExtra(t *testing.T) {
 	}
 }
 
+// stdoutRunner answers every command with out.
+type stdoutRunner struct{ out string }
+
+func (r stdoutRunner) RunLine(context.Context, string, string, string) (audit.Result, error) {
+	return audit.Result{Stdout: []byte(r.out)}, nil
+}
+
+func (r stdoutRunner) RunInput(context.Context, string, string, string, []byte) (audit.Result, error) {
+	return audit.Result{Stdout: []byte(r.out)}, nil
+}
+
+func TestFindWithoutGit(t *testing.T) {
+	if line := findLine(nil); !strings.HasPrefix(line, "command -v git >/dev/null 2>&1 || { echo "+noGit+"; exit 0; }; ") {
+		t.Errorf("line %q does not check for git first", line)
+	}
+	_, err := New(stdoutRunner{noGit + "\n"}).Find(context.Background(), "srv", nil)
+	var ae *apperr.Error
+	if !errors.As(err, &ae) || ae.Code != apperr.CmdMissing {
+		t.Errorf("err = %v, want CMD_MISSING", err)
+	}
+	repos, err := New(stdoutRunner{"/srv/a/.git\n"}).Find(context.Background(), "srv", nil)
+	if err != nil || len(repos) != 1 {
+		t.Errorf("with git = %v, %v", repos, err)
+	}
+}
+
 func TestParseFind(t *testing.T) {
 	out := strings.Join([]string{
-		"/var/www/shop/.git",
-		"/home/deploy/api/.git",
+		"/var/www/shop/.git\x1fhttps://deploy:ghp_secret@github.com/acme/shop.git",
+		"/home/deploy/api/.git\x1fgit@gitlab.com:team/sub/api.git",
 		"/srv/home/deploy/api/.git",
 		"/home/deploy/api/.git",
 		"/opt/tool/.git\r",
@@ -67,10 +95,10 @@ func TestParseFind(t *testing.T) {
 	}, "\n")
 	got := parseFind([]byte(out))
 	want := []Repo{
-		{"/home/deploy/api", "api"},
-		{"/opt/tool", "tool"},
-		{"/srv/home/deploy/api", "api"},
-		{"/var/www/shop", "shop"},
+		{"/home/deploy/api", "api", "gitlab.com", "team/sub"},
+		{"/opt/tool", "tool", "", ""},
+		{"/srv/home/deploy/api", "api", "", ""},
+		{"/var/www/shop", "shop", "github.com", "acme"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %v, want %v", got, want)
@@ -191,9 +219,9 @@ func TestGitError(t *testing.T) {
 }
 
 func TestParseLogRecord(t *testing.T) {
-	rec := "\nabc123\x1fabc\x1fp1 p2\x1fAn\x1f1700000000\x1fHEAD -> refs/heads/main, refs/remotes/origin/main, refs/remotes/origin/HEAD, tag: refs/tags/v1.2, refs/heads/feature/x\x1fMerge branch 'x'"
+	rec := "\nabc123\x1fabc\x1fp1 p2\x1fAn\x1fan@example.com\x1f1700000000\x1fHEAD -> refs/heads/main, refs/remotes/origin/main, refs/remotes/origin/HEAD, tag: refs/tags/v1.2, refs/heads/feature/x\x1fMerge branch 'x'"
 	c := parseLogRecord(rec)
-	if c == nil || c.Subject != "Merge branch 'x'" || strings.Join(c.Parents, ",") != "p1,p2" || c.Time != 1700000000 {
+	if c == nil || c.Subject != "Merge branch 'x'" || strings.Join(c.Parents, ",") != "p1,p2" || c.Time != 1700000000 || c.Email != "an@example.com" {
 		t.Fatalf("got %+v", c)
 	}
 	want := []Ref{{"main", RefHead}, {"origin/main", RefRemote}, {"v1.2", RefTag}, {"feature/x", RefLocal}}
@@ -205,8 +233,24 @@ func TestParseLogRecord(t *testing.T) {
 			t.Errorf("ref %d = %+v, want %+v", i, c.Refs[i], want[i])
 		}
 	}
-	root := parseLogRecord("r00t\x1fr00\x1f\x1fAn\x1f1\x1fHEAD\x1finit")
+	root := parseLogRecord("r00t\x1fr00\x1f\x1fAn\x1f\x1f1\x1fHEAD\x1finit")
 	if root == nil || len(root.Parents) != 0 || len(root.Refs) != 1 || root.Refs[0].Kind != RefHead {
 		t.Fatalf("root %+v", root)
+	}
+}
+
+func TestRemoteOwner(t *testing.T) {
+	for u, want := range map[string]string{
+		"git@github.com:Octo/app.git":              "github.com Octo",
+		"ssh://git@git.example.com:2222/a/b/c.git": "git.example.com a/b",
+		"https://tok@GitHub.com/acme/site":         "github.com acme",
+		"https://github.com/app":                   " ",
+		"/srv/mirror/app.git":                      " ",
+		"":                                         " ",
+	} {
+		host, owner := remoteOwner(u)
+		if host+" "+owner != want {
+			t.Errorf("%q = %q %q, want %q", u, host, owner, want)
+		}
 	}
 }

@@ -187,3 +187,132 @@ g switch -qc feature; g push -q origin feature 2>/dev/null`)
 		t.Fatalf("auth failure: %+v", r)
 	}
 }
+
+// The deploy line, run by the server's shell, marks each step and the end
+// with its exit code, and stops at the step that fails.
+func TestDeployLineMarks(t *testing.T) {
+	m, id := testsshd.Connect(t)
+	testsshd.Run(t, m, id, `set -e; rm -rf ~/gitdeploy; mkdir -p ~/gitdeploy; cd ~/gitdeploy; git init -q
+git -c user.name=Tester -c user.email=t@example.com commit -q --allow-empty -m first`)
+	t.Cleanup(func() { testsshd.Run(t, m, id, `rm -rf ~/gitdeploy`) })
+
+	mark := func(nonce, ev string) string { return "\x1b]7761;davish-deploy;" + nonce + ";" + ev + "\a" }
+	for _, c := range []struct {
+		steps []git.Step
+		want  []string
+		not   string
+	}{
+		{[]git.Step{{Command: "echo one"}, {Command: `echo "it's $(echo two)"`}}, []string{"begin;2", "step;1", "one", "step;2", "it's two", "end;0;"}, "end;1"},
+		{[]git.Step{{Command: "true"}, {Command: "f() { return 3; }; f"}, {Command: "echo never"}}, []string{"begin;3", "step;2", "end;3"}, "never"},
+	} {
+		d, err := git.DeployLine("/home/tester/gitdeploy", c.steps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := testsshd.Run(t, m, id, d.Line)
+		at := 0
+		for _, w := range c.want {
+			if strings.HasPrefix(w, "begin") || strings.HasPrefix(w, "step") || strings.HasPrefix(w, "end") {
+				w = strings.TrimSuffix(mark(d.Nonce, w), "\a")
+			}
+			i := strings.Index(out[at:], w)
+			if i < 0 {
+				t.Fatalf("%v: %q missing after offset %d in %q", c.steps, w, at, out)
+			}
+			at += i + len(w)
+		}
+		if strings.Contains(out, c.not) {
+			t.Errorf("%v: output has %q: %q", c.steps, c.not, out)
+		}
+	}
+}
+
+// The deploy info script runs on the server's sh and finds the Node
+// scripts and compose file of a repository.
+func TestDeployInfo(t *testing.T) {
+	m, id := testsshd.Connect(t)
+	s := git.New(audit.NewRunner(m, audit.New(discard{})))
+	testsshd.Run(t, m, id, `set -e; rm -rf '/tmp/deploy info'; mkdir -p '/tmp/deploy info'; cd '/tmp/deploy info'; git init -q
+printf '{"scripts":{"build":"vite build","test":"vitest"}}' > package.json
+echo '{}' > package-lock.json; echo 'services: {}' > compose.yaml`)
+	t.Cleanup(func() { testsshd.Run(t, m, id, `rm -rf '/tmp/deploy info'`) })
+
+	info, err := s.DeployInfo(context.Background(), id, "/tmp/deploy info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Install == nil || info.Install.Command != "npm ci" {
+		t.Errorf("install = %+v", info.Install)
+	}
+	if len(info.Builds) != 2 || info.Builds[0].Command != "npm run build" {
+		t.Errorf("builds = %+v", info.Builds)
+	}
+	if !info.Compose || len(info.Runners) == 0 || info.Runners[len(info.Runners)-1].Kind != "compose" {
+		t.Errorf("compose = %v, runners = %+v", info.Compose, info.Runners)
+	}
+
+	_, err = s.DeployInfo(context.Background(), id, "/tmp/no such repo")
+	var ae *apperr.Error
+	if !errors.As(err, &ae) || ae.Code != apperr.NotFound {
+		t.Errorf("missing folder: %v", err)
+	}
+}
+
+func TestFindOnServerWithoutGit(t *testing.T) {
+	m, id := testsshd.Connect(t)
+	s := git.New(audit.NewRunner(m, audit.New(discard{})))
+	testsshd.Exec(t, "mv", "/usr/bin/git", "/usr/bin/git.off")
+	t.Cleanup(func() { testsshd.Exec(t, "mv", "/usr/bin/git.off", "/usr/bin/git") })
+
+	_, err := s.Find(context.Background(), id, nil)
+	var ae *apperr.Error
+	if !errors.As(err, &ae) || ae.Code != apperr.CmdMissing {
+		t.Errorf("err = %v, want CMD_MISSING", err)
+	}
+}
+
+func TestIdentityAndClone(t *testing.T) {
+	m, id := testsshd.Connect(t)
+	s := git.New(audit.NewRunner(m, audit.New(discard{})))
+	ctx := context.Background()
+	testsshd.Run(t, m, id, `set -e; rm -rf ~/gitclone; mkdir -p ~/gitclone; cd ~/gitclone
+git init -q --bare -b main src.git
+git -c user.name=T -c user.email=t@example.com clone -q src.git w 2>/dev/null; cd w
+git -c user.name=T -c user.email=t@example.com commit -q --allow-empty -m one; git push -q origin HEAD:main 2>/dev/null
+mkdir -p ~/gitclone/full; echo x > ~/gitclone/full/f`)
+	t.Cleanup(func() { testsshd.Run(t, m, id, `rm -rf ~/gitclone`) })
+
+	me, err := s.Identity(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if me.User != "tester" || me.Home != "/home/tester" {
+		t.Errorf("identity = %+v", me)
+	}
+	// The test container may have no way out; each host still answers.
+	for _, h := range git.IdentityHosts {
+		if l, err := s.HostLogin(ctx, id, h); err != nil || l.Host != h {
+			t.Errorf("%s = %+v, %v", h, l, err)
+		}
+	}
+	if _, err := s.HostLogin(ctx, id, "evil.example.com"); err == nil {
+		t.Error("unknown host asked")
+	}
+
+	// A local path is not a URL Davish clones; an https one that cannot be
+	// reached fails without a prompt, and a full folder is left alone.
+	if _, err := s.Clone(ctx, id, git.CloneSpec{URL: "/home/tester/gitclone/src.git", Dir: "/home/tester/gitclone/a"}); err == nil {
+		t.Error("local path accepted")
+	}
+	r, err := s.Clone(ctx, id, git.CloneSpec{URL: "https://127.0.0.1:1/o/a.git", Dir: "/home/tester/gitclone/full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Error == "" {
+		t.Errorf("clone into a full folder = %+v", r)
+	}
+	out := testsshd.Run(t, m, id, `cat ~/gitclone/full/f`)
+	if strings.TrimSpace(out) != "x" {
+		t.Errorf("full folder changed: %q", out)
+	}
+}

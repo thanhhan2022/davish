@@ -5,16 +5,17 @@ import { relaunch } from '../api/update'
 import type { IconName } from '../ui/icons'
 import { flushPersist, load, save } from '../stores/persist'
 import type vi from './vi'
+import type { MobileMessages } from './phone'
 
 export type { AgoUnit } from './vi'
 
-export type Lang = 'vi' | 'en'
+export const LANGS = ['vi', 'en', 'zh', 'es', 'de', 'ko', 'fr', 'ar', 'pt'] as const
 
-export const LANGS: readonly Lang[] = ['vi', 'en']
+export type Lang = (typeof LANGS)[number]
 
 // vi.ts is `as const`; another language must match its shape, not its text.
 // Icon names stay literal since they are not translated.
-type Widen<T> = T extends IconName
+export type Widen<T> = T extends IconName
   ? T
   : T extends string
     ? string
@@ -30,17 +31,45 @@ type Widen<T> = T extends IconName
 
 export type Messages = Widen<typeof vi>
 
-const LOCALES: Record<Lang, string> = { vi: 'vi-VN', en: 'en-US' }
+/** The catalog as the phone app has it, with its own strings. */
+export type PhoneMessages = Messages & { readonly mobile: MobileMessages }
 
-/** Every user-facing string, in the current language. */
-export let t: Messages
+const LOCALES: Record<Lang, string> = {
+  vi: 'vi-VN',
+  en: 'en-US',
+  zh: 'zh-CN',
+  es: 'es-ES',
+  de: 'de-DE',
+  ko: 'ko-KR',
+  fr: 'fr-FR',
+  ar: 'ar',
+  pt: 'pt-BR',
+}
+
+const LOADERS = {
+  vi: () => import('./vi'),
+  en: () => import('./en'),
+  zh: () => import('./zh'),
+  es: () => import('./es'),
+  de: () => import('./de'),
+  ko: () => import('./ko'),
+  fr: () => import('./fr'),
+  ar: () => import('./ar'),
+  pt: () => import('./pt'),
+} satisfies Record<Lang, () => Promise<{ default: Messages }>>
+
+/**
+ * Every user-facing string, in the current language. t.mobile exists only
+ * in the phone build (phone/index.ts); only phone code reads it.
+ */
+export let t: PhoneMessages
 /** The current language. */
 export let lang: Lang
 /** For Intl and toLocale*: numbers and dates follow the UI language. */
 export let locale: string
 
 function isLang(v: unknown): v is Lang {
-  return v === 'vi' || v === 'en'
+  return LANGS.some((lang) => lang === v)
 }
 
 /** The saved choice; before one is made, the system's language. */
@@ -51,14 +80,19 @@ export function savedLang(): Lang {
   if (isLang(param)) return param
   const saved = load<unknown>('lang', null)
   if (isLang(saved)) return saved
-  const sys = typeof navigator === 'undefined' ? 'vi' : navigator.language
-  return sys.toLowerCase().startsWith('vi') ? 'vi' : 'en'
+  const sys = (typeof navigator === 'undefined' ? 'vi' : navigator.language)
+    .toLowerCase()
+    .split('-')[0]
+  return isLang(sys) ? sys : 'en'
 }
 
 /** Loads the strings of pick (the saved language by default); call before mounting. */
 export async function loadLang(pick: Lang = savedLang()): Promise<void> {
-  const mod = pick === 'en' ? await import('./en') : await import('./vi')
-  t = mod.default
+  // The desktop's t has no mobile: only phone code, never loaded there, reads it.
+  t = (await LOADERS[pick]()).default as unknown as PhoneMessages
+  // The phone app says "this phone" where the desktop says "this computer"
+  // (phone/index.ts). Written out so the desktop build drops it.
+  if (import.meta.env.MODE === 'mobile') t = (await import('./phone')).forPhone(t, pick)
   lang = pick
   locale = LOCALES[pick]
 }

@@ -32,6 +32,8 @@
     ongittest: (k: ServerKey, host: GitHost) => void
     onpush: (k: LocalKey) => void
     onuse: (k: LocalKey) => void
+    /** Send a local key to a phone (ADR 0053); not on the phone itself. */
+    onsend?: (k: LocalKey) => void
   }
 
   let {
@@ -46,6 +48,7 @@
     ongittest,
     onpush,
     onuse,
+    onsend,
   }: Props = $props()
 
   let copied = $state(false)
@@ -123,6 +126,14 @@
         onclick={() => sel.kind === 'local' && onuse(sel.key)}
         >{inUse ? t.keys.inUse : t.keys.useForServer}</button
       >
+      {#if onsend}
+        <button
+          type="button"
+          class="btn"
+          disabled={busy}
+          onclick={() => sel.kind === 'local' && onsend(sel.key)}>{t.keys.handoff.send}</button
+        >
+      {/if}
     {/if}
   </div>
 
@@ -138,7 +149,7 @@
   {/if}
 
   <h4>{t.keys.publicKey}</h4>
-  <!-- Public keys only; never a private one. Shown as text (docs/SECURITY.md). -->
+  <!-- Public keys only; never a private one. Shown as text (.claude/docs/SECURITY.md). -->
   <pre class="public">{publicLine}</pre>
 </section>
 
@@ -291,6 +302,7 @@
     font-size: var(--text-xs);
     white-space: pre-wrap;
     word-break: break-all;
+    -webkit-user-select: text;
     user-select: text;
   }
 </style>

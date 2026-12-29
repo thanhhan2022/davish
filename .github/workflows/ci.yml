@@ -14,8 +14,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -28,19 +29,19 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version: 26.15.1
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
       - name: Linux build deps
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+        # Cached .debs, and a retry when a mirror crawls (.github/actions/linux-deps).
+        timeout-minutes: 20
+        uses: ./.github/actions/linux-deps
 
       - name: Install tools
         run: |
-          go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.0
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
           go install golang.org/x/vuln/cmd/govulncheck@latest
 
       - name: Install frontend deps
@@ -53,9 +54,19 @@ jobs:
       - name: Bundle budget
         run: cd frontend && npm run budget
 
+      # The action downloads golangci-lint from GitHub Releases, which answers
+      # 504 now and then. On any failure, lint again with the same version
+      # built through the Go module proxy: a download error passes, a real
+      # lint error fails again.
       - uses: golangci/golangci-lint-action@v8
+        id: lint
+        continue-on-error: true
         with:
           version: v2.15.0
+
+      - name: golangci-lint (again, through the Go module proxy)
+        if: steps.lint.outcome == 'failure'
+        run: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run
 
       - name: Check
         run: |
@@ -63,10 +74,14 @@ jobs:
           go test -race ./...
           cd frontend && npm run check && npm run lint && npm run test
 
+      # npm audit checks what ships in the app. Build and test tools (vite,
+      # vitest, svelte-check) never reach users, and an advisory with no
+      # fixed version yet (picomatch, GHSA-fc5q-39xc-vjpf) would block every
+      # release.
       - name: Audit
         run: |
           govulncheck ./...
-          cd frontend && npm audit --audit-level=high
+          cd frontend && npm audit --omit=dev --audit-level=high
 
       - name: Build app
         run: |
@@ -74,14 +89,29 @@ jobs:
           elif [ "$RUNNER_OS" = "macOS" ]; then wails build -platform darwin/universal; \
           else wails build; fi
 
+      # Releases ship a Windows ARM64 build too (#294); it must keep building.
+      - name: Build app (Windows ARM64)
+        if: runner.os == 'Windows'
+        run: wails build -platform windows/arm64 -o Davish-arm64.exe
+
+      # The Linux artifact is the release tarball (scripts/package-linux.sh), so
+      # its packaging runs on every CI run and the desktop entry script can be
+      # tried from a CI build (#305). The other systems upload what wails built.
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          scripts/package-linux.sh dist/Davish-ci-linux-amd64.tar.gz
+          scripts/package-deb.sh 0.0.0 dist/Davish-ci-linux-amd64.deb
+
       - uses: actions/upload-artifact@v4
         with:
           name: davish-${{ runner.os }}
-          path: build/bin/
+          path: ${{ runner.os == 'Linux' && 'dist/Davish-ci-linux-amd64.tar.gz' || 'build/bin/' }}
 
   # Talks to the throwaway sshd container from test/sshd (never a real server).
   integration:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -91,9 +121,9 @@ jobs:
 
       # The main package links Wails, which needs these to compile on Linux.
       - name: Linux build deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+        # Cached .debs, and a retry when a mirror crawls (.github/actions/linux-deps).
+        timeout-minutes: 20
+        uses: ./.github/actions/linux-deps
 
       # main.go embeds frontend/dist; these tests never serve it, so an
       # empty placeholder saves installing Node and building the UI.
@@ -102,10 +132,97 @@ jobs:
 
       - name: Start test sshd
         run: make sshd-up
+        env:
+          # The runners sit in Azure; Ubuntu's own mirrors are slow from there.
+          UBUNTU_MIRROR: http://azure.archive.ubuntu.com/ubuntu
 
       - name: Integration tests
         run: make test-integration
 
+      - name: Test sshd state on failure
+        if: failure()
+        run: |
+          docker compose -f test/sshd/compose.yml exec -T sshd sh -c \
+            'systemctl --failed --no-pager; systemctl status mongod --no-pager; journalctl -u mongod -n 50 --no-pager; tail -50 /var/log/mongodb/mongod.log' || true
+
       - name: Stop test sshd
         if: always()
         run: make sshd-down
+
+  # The phone app (ADR 0050): its Go core as an Android library, then the
+  # debug APK, so a change in internal/* or lib/api that breaks the phone
+  # shows here.
+  mobile-core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.15.1
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            mobile/package-lock.json
+
+      # The runner image has the Android SDK, an NDK and JDK 17 and 21.
+      - name: Build mobilecore.aar
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" JAVA_HOME="$JAVA_HOME_17_X64"
+          scripts/mobile-core.sh
+
+      - name: Build the debug APK
+        run: |
+          (cd frontend && npm ci)
+          cd mobile
+          npm ci
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          npm run apk
+          # The variant a release also builds, for F-Droid.
+          npm run apk:fdroid
+
+  # The iOS shell (ADR 0050): the core as an xcframework, then the app for
+  # the simulator and, unsigned, for a device. Nothing is signed or published.
+  mobile-ios:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.15.1
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            mobile/package-lock.json
+
+      - name: Build Mobilecore.xcframework
+        run: scripts/mobile-core.sh ios
+
+      - name: Build the app
+        run: |
+          (cd frontend && npm ci)
+          cd mobile
+          npm ci
+          npm run ios
+          xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+          ../scripts/build-ios.sh
+
+      # For trying a branch on an iPhone: sign it with your own Apple ID in
+      # a sideloading tool (mobile/README.md).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: davish-ios-unsigned
+          path: mobile/ios/App/build/Davish-ios-unsigned.ipa
+          retention-days: 7

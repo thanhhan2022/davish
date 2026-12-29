@@ -1,24 +1,52 @@
 <script lang="ts">
-  import type { NginxSite } from '../../lib/api/nginx'
+  import type { NginxContainer, NginxSite } from '../../lib/api/nginx'
   import { locale, t } from '../../lib/i18n'
   import Icon from '../../lib/ui/Icon.svelte'
-  import { openFileInEditor } from '../../lib/wm/intents.svelte'
-  import { certState, daysLeft } from './sites'
+  import { fileTarget, siteNote } from './containers'
+  import { certState, daysLeft, stateLabel } from './sites'
 
   interface Props {
-    serverID: string
     site: NginxSite
+    /** The container nginx runs in, null for an nginx on the server itself. */
+    container: NginxContainer | null
     busy: boolean
     /** A note after a toggle, with a way to reload. */
     flash: string
+    /** Opens the site's file at line: in the Editor, or read-only from a container. */
+    onopen: (site: NginxSite, line?: number) => void
     ontoggle: (site: NginxSite) => void
     onremove: (site: NginxSite) => void
     onreload: () => void
     onssl: (site: NginxSite) => void
     onedit: (site: NginxSite) => void
+    /** OpenLiteSpeed (#278): only shown, with the file to open. */
+    readonly?: boolean
+    /** Apache or Caddy by name (#278): turned on and off where the layout has links, nothing else. */
+    web?: string
   }
 
-  let { serverID, site, busy, flash, ontoggle, onremove, onreload, onssl, onedit }: Props = $props()
+  let {
+    site,
+    container,
+    busy,
+    flash,
+    onopen,
+    ontoggle,
+    onremove,
+    onreload,
+    onssl,
+    onedit,
+    readonly = false,
+    web,
+  }: Props = $props()
+
+  // In a container only reading, testing and reloading: changes that write
+  // files and links run on the server's own nginx (#370).
+  const onServer = $derived(container === null && !readonly)
+  /** nginx's own actions: certificates, the site editor, deleting. */
+  const nginxOnly = $derived(onServer && !web)
+  const editable = $derived('editor' in fileTarget(site.path, site.hostPath, container))
+  const note = $derived(siteNote(site, container))
 
   const fmtDate = new Intl.DateTimeFormat(locale, {
     day: '2-digit',
@@ -33,37 +61,48 @@
     <div class="heading">
       <h3>{site.name}</h3>
       <p class="path"><code>{site.path}</code></p>
+      {#if container && site.hostPath && !container.managed}
+        <p class="path">{t.nginx.container.onServer} <code>{site.hostPath}</code></p>
+      {/if}
     </div>
   </header>
 
   <p class="state" class:on={site.enabled}>
-    {site.kind === 'conf' ? t.nginx.alwaysOn : site.enabled ? t.nginx.on : t.nginx.off}
+    {t.nginx[stateLabel(site)]}
   </p>
 
   <div class="actions">
-    {#if site.toggleable}
+    {#if onServer && site.toggleable}
       <button type="button" class="btn" disabled={busy} onclick={() => ontoggle(site)}>
         {site.enabled ? t.nginx.disable : t.nginx.enable}
       </button>
     {/if}
-    {#if site.enabled && !site.servers.some((s) => s.ssl)}
+    {#if nginxOnly && site.enabled && !site.servers.some((s) => s.ssl)}
       <button type="button" class="btn" disabled={busy} onclick={() => onssl(site)}>
         {t.nginx.ssl.open}
       </button>
     {/if}
-    {#if site.kind === 'conf' || site.toggleable}
+    {#if nginxOnly && (site.kind === 'conf' || site.toggleable)}
       <button type="button" class="btn" disabled={busy} onclick={() => onedit(site)}>
         {t.nginx.edit.open}
       </button>
     {/if}
-    <button type="button" class="btn" onclick={() => openFileInEditor(serverID, site.path)}>
-      {t.nginx.openFile}
+    <button type="button" class="btn" onclick={() => onopen(site)}>
+      {editable ? t.nginx.openFile : t.nginx.container.showFile}
     </button>
-    <button type="button" class="btn remove" disabled={busy} onclick={() => onremove(site)}>
-      {t.nginx.remove}
-    </button>
+    {#if nginxOnly}
+      <button type="button" class="btn remove" disabled={busy} onclick={() => onremove(site)}>
+        {t.nginx.remove}
+      </button>
+    {/if}
   </div>
-  {#if !site.toggleable && site.kind === 'site'}<p class="hint">{t.nginx.fileInEnabled}</p>{/if}
+  {#if nginxOnly && !site.toggleable && site.kind === 'site'}
+    <p class="hint">{t.nginx.fileInEnabled}</p>
+  {:else if web && !site.toggleable}
+    <p class="hint">{t.nginx.web.alwaysOn(web)}</p>
+  {/if}
+  {#if note}<p class="hint">{t.nginx.container.notes[note]}</p>{/if}
+  {#if readonly}<p class="hint">{t.nginx.web.readOnly}</p>{/if}
 
   {#if flash}
     <div class="flash" role="status">
@@ -80,11 +119,7 @@
     <div class="block">
       <div class="block-head">
         <h4>{t.nginx.servers}</h4>
-        <button
-          type="button"
-          class="link"
-          onclick={() => openFileInEditor(serverID, site.path, srv.line)}
-        >
+        <button type="button" class="link" onclick={() => onopen(site, srv.line)}>
           {t.nginx.serverAt(srv.line)}
         </button>
       </div>
@@ -191,6 +226,7 @@
     font-size: var(--text-sm);
     white-space: pre-wrap;
     word-break: break-all;
+    -webkit-user-select: text;
     user-select: text;
   }
 

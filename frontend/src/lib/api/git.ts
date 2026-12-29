@@ -4,6 +4,10 @@ import * as App from '../../../wailsjs/go/app/App'
 export interface Repo {
   path: string
   name: string
+  /** From the origin remote; both empty without one. */
+  host: string
+  /** The user, org or GitLab group the repository belongs to. */
+  owner: string
 }
 
 export type RefKind = 'head' | 'local' | 'remote' | 'tag'
@@ -21,6 +25,8 @@ export interface Commit {
   /** Unix seconds. */
   time: number
   subject: string
+  /** Filled by gitLog only, for author avatars. */
+  email?: string
   /** Filled by gitLog only, to draw the graph. */
   parents: string[]
   refs: Ref[]
@@ -133,12 +139,152 @@ export interface ClonePlan {
 
 export const gitPlanClone = (spec: CloneSpec): Promise<ClonePlan> => App.GitPlanClone(spec)
 
+/** Runs a clone the server can do without a prompt; GIT_AUTH_FAILED means it needs a terminal. */
+export const gitClone = (serverID: string, spec: CloneSpec): Promise<OpResult> =>
+  App.GitClone(serverID, spec) as Promise<OpResult>
+
+/** A public key in ~/.ssh on the server. */
+export interface SSHKey {
+  type: string
+  bits: number
+  fingerprint: string
+  comment: string
+}
+
+/** What a code host answered to ssh -T with the server's keys. */
+export interface HostLogin {
+  host: string
+  state: 'ok' | 'denied' | 'unreachable'
+  /** The user, or owner/repo for a deploy key. */
+  account: string
+  deploy: boolean
+}
+
+/** Who the session is on the server and as whom git and the code hosts know it. */
+export interface Identity {
+  user: string
+  home: string
+  host: string
+  gitName: string
+  gitEmail: string
+  /** credential.helper, which keeps HTTPS tokens. */
+  helper: string
+  keys: SSHKey[]
+  hosts: HostLogin[]
+}
+
+/** The quick part: no network call, hosts left empty. */
+export const gitIdentity = (serverID: string): Promise<Identity> =>
+  App.GitIdentity(serverID) as Promise<Identity>
+
+/** The code hosts gitHostLogin can ask (internal/git.identityHosts). */
+export const CODE_HOSTS = ['github.com', 'gitlab.com'] as const
+
+/** Asks one code host which account the server's keys sign in as; 8 s at most. */
+export const gitHostLogin = (serverID: string, host: string): Promise<HostLogin> =>
+  App.GitHostLogin(serverID, host) as Promise<HostLogin>
+
 export const gitInitCommand = (dir: string, remote: string, url: string): Promise<string> =>
   App.GitInitCommand(dir, remote, url)
 
 export const gitRemoteCommand = (dir: string, remote: string, url: string): Promise<string> =>
   App.GitRemoteCommand(dir, remote, url)
 
-/** A deploy recipe's steps as one terminal line that stops at a failure. */
-export const gitDeployLine = (dir: string, steps: string[]): Promise<string> =>
+/** A deploy step Davish offers, its command ready to run in the repository. */
+export interface DeployOption {
+  /** A script name, a pm2 process, a systemd unit, a compose project. */
+  name: string
+  command: string
+  /** The command asks for a password in the terminal. */
+  sudo: boolean
+}
+
+export type RunnerKind = 'pm2' | 'systemd' | 'compose'
+
+/** Something running the app now, found on the server. */
+export interface AppRunner extends DeployOption {
+  kind: RunnerKind
+}
+
+/** What a deploy of a repository can be made of (internal/git.DeployInfo). */
+export interface DeployInfo {
+  pull: DeployOption
+  install: DeployOption | null
+  builds: DeployOption[]
+  runners: AppRunner[]
+  /** The folder has a compose file. */
+  compose: boolean
+}
+
+export const gitDeployInfo = (serverID: string, dir: string): Promise<DeployInfo> =>
+  App.GitDeployInfo(serverID, dir) as Promise<DeployInfo>
+
+/** A step to run: the command, and the words shown for it. */
+export interface DeployStep {
+  label: string
+  command: string
+}
+
+/** A recipe as one terminal line (internal/git.Deploy). */
+export interface DeployLine {
+  line: string
+  /** Tags the progress marks the line prints (.claude/docs/adr/0012). */
+  nonce: string
+  /** Labels of the steps that run. */
+  steps: string[]
+  /** A step runs sudo: the user presses Enter and types the password. */
+  sudo: boolean
+}
+
+/** Deploy steps as one terminal line that stops at a failure. */
+export const gitDeployLine = (dir: string, steps: DeployStep[]): Promise<DeployLine> =>
   App.GitDeployLine(dir, steps)
+
+/** One secret to paste into the repository's Actions secrets, shown once. */
+export interface ActionsSecret {
+  name: string
+  value: string
+}
+
+/** Deploying from GitHub Actions on push (ADR 0012): what the dialog shows. */
+export interface ActionsPlan {
+  repo: string
+  secrets: ActionsSecret[]
+  /** The exact command that adds the key to the deploy user's authorized_keys. */
+  addCommand: string
+  authorizedLine: string
+  workflow: string
+  workflowPath: string
+  workflowExists: boolean
+  /** A step runs sudo, which nobody can answer on Actions. */
+  sudo: boolean
+  secretsURL: string
+}
+
+export const gitActionsPlan = (
+  serverID: string,
+  dir: string,
+  branch: string,
+  steps: DeployStep[],
+): Promise<ActionsPlan> => App.GitActionsPlan(serverID, dir, branch, steps) as Promise<ActionsPlan>
+
+export const gitActionsAddKey = (serverID: string, line: string): Promise<void> =>
+  App.GitActionsAddKey(serverID, line)
+
+/** The authorized_keys lines Davish added for repo: what removing takes. */
+export const gitActionsKeys = (serverID: string, repo: string): Promise<string[]> =>
+  App.GitActionsKeys(serverID, repo).then((l) => l ?? [])
+
+/** Removes those lines, only if they are still the ones shown. */
+export const gitActionsRemoveKeys = (
+  serverID: string,
+  repo: string,
+  shown: string[],
+): Promise<void> => App.GitActionsRemoveKeys(serverID, repo, shown)
+
+export const gitActionsWriteWorkflow = (
+  serverID: string,
+  dir: string,
+  content: string,
+  replace: boolean,
+): Promise<void> => App.GitActionsWriteWorkflow(serverID, dir, content, replace)

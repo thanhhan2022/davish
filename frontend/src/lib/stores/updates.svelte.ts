@@ -1,4 +1,4 @@
-// Davish's own updates (docs/adr/0009-self-update.md): checked at start and
+// Davish's own updates (.claude/docs/adr/0009-self-update.md): checked at start and
 // every few hours while allowed, or by hand from the menu.
 import { toUserError } from '../api/errors'
 import { hasRuntime } from '../api/runtime'
@@ -23,13 +23,15 @@ class Updates {
   phase = $state<Phase>('idle')
   progress = $state(0)
   error = $state('')
+  /** What failed, for the dialog's details: the error code and the backend's text. */
+  errorDetail = $state('')
   dialog = $state(false)
   /** The version "Bỏ qua bản này" was pressed for. */
   skipped = $state(load('update:skip', ''))
 
   /** Checks now and then every few hours; returns the stop function. */
   init(): () => void {
-    if (!hasRuntime) return () => {}
+    if (!hasRuntime || !__SELF_UPDATE__) return () => {}
     const off = onUpdateProgress((p) => (this.progress = p.total > 0 ? p.done / p.total : 0))
     const auto = () => settings.autoUpdate && void this.check(false)
     const first = setTimeout(auto, 5_000)
@@ -52,11 +54,12 @@ class Updates {
     }
     this.phase = 'checking'
     this.error = ''
+    this.errorDetail = ''
     if (manual) this.dialog = true
     try {
       this.status = await updateCheck()
     } catch (e) {
-      this.error = toUserError(e).message
+      this.fail(e)
     } finally {
       this.phase = 'idle'
     }
@@ -80,11 +83,12 @@ class Updates {
     this.phase = 'downloading'
     this.progress = 0
     this.error = ''
+    this.errorDetail = ''
     try {
       await updateInstall(v)
       this.phase = 'ready'
     } catch (e) {
-      this.error = toUserError(e).message
+      this.fail(e)
       this.phase = 'idle'
     }
   }
@@ -93,8 +97,14 @@ class Updates {
     try {
       await updateRestart()
     } catch (e) {
-      this.error = toUserError(e).message
+      this.fail(e)
     }
+  }
+
+  private fail(e: unknown) {
+    const err = toUserError(e)
+    this.error = err.message
+    this.errorDetail = `${err.code}: ${err.detail}`
   }
 
   skip() {

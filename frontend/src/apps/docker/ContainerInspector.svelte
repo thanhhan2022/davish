@@ -11,13 +11,15 @@
     LogLine,
   } from '../../lib/api/docker'
   import { toUserError } from '../../lib/api/errors'
+  import { withSudo } from '../../lib/stores/sudoPrompt.svelte'
   import { formatBytes, formatDuration, formatPct } from '../../lib/format'
   import { t } from '../../lib/i18n'
   import { lineLevel } from '../../lib/logLevel'
   import ConfirmCommand from '../../lib/ui/ConfirmCommand.svelte'
   import Icon from '../../lib/ui/Icon.svelte'
   import NeedsRoot from '../../lib/ui/NeedsRoot.svelte'
-  import { openLogs } from '../../lib/wm/intents.svelte'
+  import { hostPorts } from '../../lib/publish'
+  import { openLogs, publishSite } from '../../lib/wm/intents.svelte'
   import { backend } from './backend'
   import { canDo, clock, health, since } from './containers'
 
@@ -92,7 +94,7 @@
 
   async function ask(action: ContainerAction) {
     try {
-      const plan = await backend.plan(name, action)
+      const plan = await backend.plan(serverID, name, action)
       if (plan.confirm) confirming = plan
       else await run(plan)
     } catch (e) {
@@ -107,7 +109,8 @@
     flash = null
     const n = plan.name
     try {
-      await backend.act(serverID, n, plan.action)
+      if (!(await withSudo(serverID, plan.sudo, () => backend.act(serverID, n, plan.action))))
+        return
       if (name === n) flash = { text: t.docker.done[plan.action](n), ok: true }
     } catch (e) {
       const ue = toUserError(e)
@@ -133,6 +136,7 @@
   useAppMenu(() =>
     actions.map((a) => ({
       label: `${t.docker.actions[a]} ${container.name}…`,
+      command: `docker.${a}`,
       disabled: busy !== null || !canDo(status, a),
       run: () => void ask(a),
     })),
@@ -151,6 +155,11 @@
   <p class="state {health(status)}">
     {t.docker.states[status] ?? status}
     {#if stateLine(detail)}<span class="muted">· {stateLine(detail)}</span>{/if}
+    <!-- Why a check fails sits here as well as in the facts: it is the one
+         thing a person opens an unhealthy container to find out. -->
+    {#if detail?.health === 'unhealthy' && detail.healthOutput}
+      <span class="why">{detail.healthOutput}</span>
+    {/if}
   </p>
 
   <div class="actions">
@@ -196,11 +205,37 @@
         <dt>{t.docker.health}</dt>
         <dd class:bad={detail.health === 'unhealthy'}>
           {t.docker.healths[detail.health] ?? detail.health}
+          {#if detail.health === 'unhealthy' && (detail.healthFails ?? 0) > 0}
+            <span class="muted">· {t.docker.healthFails(detail.healthFails ?? 0)}</span>
+          {/if}
         </dd>
+        <!-- A failing check says why: without its own command and last words,
+             "unhealthy" cannot be told from a check that was copied from
+             another container and probes a port nothing listens on. -->
+        {#if detail.healthTest?.length}
+          <dt>{t.docker.healthCheck}</dt>
+          <dd class="mono check">{detail.healthTest.join(' ')}</dd>
+        {/if}
+        {#if detail.health === 'unhealthy' && detail.healthOutput}
+          <dt></dt>
+          <dd class="mono check out">{detail.healthOutput}</dd>
+        {/if}
       {/if}
       {#if detail.ports.length > 0}
         <dt>{t.docker.ports}</dt>
         <dd class="mono">{detail.ports.join('\n')}</dd>
+        {#each hostPorts(detail.ports) as port (port)}
+          <dt></dt>
+          <dd>
+            <!-- A new nginx site in front of the published port, then HTTPS. -->
+            <button
+              type="button"
+              class="btn publish"
+              onclick={() => publishSite(serverID, `127.0.0.1:${port}`)}
+              >{t.docker.publish(port)}</button
+            >
+          </dd>
+        {/each}
       {/if}
       {#if detail.mounts.length > 0}
         <dt>{t.docker.mounts}</dt>
@@ -247,7 +282,7 @@
     {/if}
   </div>
 
-  <!-- Server output is shown as text only (docs/SECURITY.md). -->
+  <!-- Server output is shown as text only (.claude/docs/SECURITY.md). -->
   {#if tab === 'inspect'}
     {#if detail}<pre class="box">{detail.json}</pre>{/if}
   {:else if logError}
@@ -404,6 +439,29 @@
     font-variant-numeric: tabular-nums;
   }
 
+  /* A check's command and its last words: readable, bounded, scrollable. */
+  .state .why {
+    display: block;
+    margin-top: 4px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--bad, #d9534f);
+    overflow-wrap: anywhere;
+  }
+
+  .facts .check {
+    font-size: 11px;
+    line-height: 1.35;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-block-size: 9em;
+    overflow: auto;
+  }
+
+  .facts .out {
+    color: var(--fg-muted);
+  }
+
   .mono {
     font-family: var(--font-mono);
     font-size: var(--text-xs);
@@ -473,6 +531,7 @@
     white-space: pre-wrap;
     word-break: break-word;
     overflow-y: auto;
+    -webkit-user-select: text;
     user-select: text;
   }
 

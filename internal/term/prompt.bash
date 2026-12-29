@@ -1,4 +1,4 @@
-# Davish prompt, handed to `bash --rcfile` by term.Start (docs/adr/0004).
+# Davish prompt, handed to `bash --rcfile` by term.Start (.claude/docs/adr/0004).
 # Nothing is written to the server. Keep it working on bash 4.2 (CentOS 7).
 
 # Load the user's environment as a login shell would; those files usually
@@ -52,7 +52,7 @@ __davish_muted='164;169;182'
 # Start of the running command, in microseconds. The DEBUG trap fires before
 # each command line and before the prompt function; only the first counts.
 __davish_t0=
-__davish_mark() {
+__davish_clock() {
 	[ -n "$__davish_t0" ] && return
 	if [ -n "${EPOCHREALTIME:-}" ]; then
 		__davish_t0=${EPOCHREALTIME/[.,]/}
@@ -60,7 +60,7 @@ __davish_mark() {
 		__davish_t0=$((SECONDS * 1000000))
 	fi
 }
-trap '__davish_mark' DEBUG
+trap '__davish_clock' DEBUG
 
 __davish_duration() {
 	local us=$1 s
@@ -87,8 +87,19 @@ __davish_seg() {
 	__davish_width=$((__davish_width + ${#text} + 3))
 }
 
+# Says the folder as OSC 7, for the terminal's "open in Files" button. Only
+# what would end the sequence early, or read as an escape, is encoded.
+__davish_cwd() {
+	local p=${PWD//\%/%25}
+	p=${p//$'\a'/%07}
+	p=${p//$'\e'/%1B}
+	p=${p//$'\n'/%0A}
+	printf '\e]7;file://%s%s\a' "${HOSTNAME:-}" "$p"
+}
+
 __davish_prompt() {
 	local code=$? now elapsed=0 dir branch status=''
+	__davish_cwd
 	if [ -n "${EPOCHREALTIME:-}" ]; then now=${EPOCHREALTIME/[.,]/}; else now=$((SECONDS * 1000000)); fi
 	[ -n "$__davish_t0" ] && elapsed=$((now - __davish_t0))
 	__davish_t0=

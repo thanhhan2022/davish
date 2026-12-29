@@ -48,6 +48,27 @@ export const filesHome = (serverID: string): Promise<string> => App.FilesHome(se
 export const filesList = (serverID: string, dir: string): Promise<Entry[]> =>
   App.FilesList(serverID, dir) as Promise<Entry[]>
 
+/** What a read as root runs, with sudo, for the confirmation (issue #177). */
+export interface RootReadPlan {
+  sudo: string
+}
+
+export const filesPlanListAsRoot = (dir: string): Promise<RootReadPlan> =>
+  App.FilesPlanListAsRoot(dir) as Promise<RootReadPlan>
+
+/** Lists a folder the login user cannot read, through sudo. */
+export const filesListAsRoot = (serverID: string, dir: string): Promise<Entry[]> =>
+  App.FilesListAsRoot(serverID, dir) as Promise<Entry[]>
+
+export const filesPlanReadAsRoot = (path: string): Promise<RootReadPlan> =>
+  App.FilesPlanReadAsRoot(path) as Promise<RootReadPlan>
+
+/** Reads a file the login user cannot read, through sudo. */
+export async function filesReadAsRoot(serverID: string, path: string): Promise<FileContent> {
+  const raw = (await App.FilesReadAsRoot(serverID, path)) as unknown as RawFile
+  return { ...raw, data: decodeBase64(raw.data) }
+}
+
 export const filesStat = (serverID: string, path: string): Promise<Entry> =>
   App.FilesStat(serverID, path) as Promise<Entry>
 
@@ -62,6 +83,10 @@ export const filesWrite = (serverID: string, path: string, data: Uint8Array): Pr
 
 export const filesMkdir = (serverID: string, path: string): Promise<void> =>
   App.FilesMkdir(serverID, path)
+
+/** Makes an empty file; fails with FS_EXISTS rather than replacing one. */
+export const filesCreate = (serverID: string, path: string): Promise<void> =>
+  App.FilesCreate(serverID, path)
 
 /** Fails with FS_EXISTS rather than replacing `to`. */
 export const filesRename = (serverID: string, from: string, to: string): Promise<void> =>
@@ -86,19 +111,20 @@ export interface CompressPlan {
   sudo: string
 }
 
-export const filesPlanCompress = (
+/** Several items of one folder into one archive named Archive. */
+export const filesPlanCompressMany = (
   serverID: string,
-  path: string,
+  paths: string[],
   format: ArchiveFormat,
-): Promise<CompressPlan> => App.FilesPlanCompress(serverID, path, format)
+): Promise<CompressPlan> => App.FilesPlanCompressMany(serverID, paths, format)
 
 /** Runs plan.command; fails with FS_STALE when the plan no longer holds. */
-export const filesCompress = (
+export const filesCompressMany = (
   serverID: string,
-  path: string,
+  paths: string[],
   format: ArchiveFormat,
   plan: CompressPlan,
-): Promise<CompressPlan> => App.FilesCompress(serverID, path, format, plan.command)
+): Promise<CompressPlan> => App.FilesCompressMany(serverID, paths, format, plan.command)
 
 export interface SaveResult {
   entry: Entry
@@ -128,6 +154,42 @@ export const filesSave = (
     opts as Parameters<typeof App.FilesSave>[3],
   ) as Promise<SaveResult>
 
+export type SaveOpts = Parameters<typeof filesSave>[3]
+
+/** How the Editor would save a file as root through sudo (ADR 0018). */
+export interface RootSavePlan {
+  /** Exactly what runs as root; the text goes in on stdin. */
+  command: string
+  /** command as it runs through sudo, for the confirmation. */
+  sudo: string
+  /** The file written: the path, or what it links to. */
+  target: string
+  backup?: string
+}
+
+export const filesPlanSaveAsRoot = (
+  serverID: string,
+  path: string,
+  opts: SaveOpts,
+): Promise<RootSavePlan> =>
+  App.FilesPlanSaveAsRoot(serverID, path, opts as Parameters<typeof App.FilesPlanSaveAsRoot>[2])
+
+/** Saves exactly as plan was confirmed; FS_STALE if the file changed meanwhile. */
+export const filesSaveAsRoot = (
+  serverID: string,
+  path: string,
+  data: Uint8Array,
+  opts: SaveOpts,
+  plan: RootSavePlan,
+): Promise<SaveResult> =>
+  App.FilesSaveAsRoot(
+    serverID,
+    path,
+    encodeBase64(data) as unknown as number[],
+    opts as Parameters<typeof App.FilesSaveAsRoot>[3],
+    plan as Parameters<typeof App.FilesSaveAsRoot>[4],
+  ) as Promise<SaveResult>
+
 export interface Access {
   /** Saving would work: file and folder writable, owner kept. */
   writable: boolean
@@ -137,3 +199,58 @@ export interface Access {
 
 export const filesAccess = (serverID: string, path: string): Promise<Access> =>
   App.FilesAccess(serverID, path)
+
+export type SearchMode = 'name' | 'content'
+
+export interface SearchQuery {
+  /** Absolute and clean; content search refuses /, /proc, /sys, /dev and /run. */
+  dir: string
+  query: string
+  mode: SearchMode
+  matchCase: boolean
+}
+
+export interface SearchHit {
+  path: string
+  /** 1-based, content search only. */
+  line?: number
+  /** The text around the match, content search only. */
+  text?: string
+}
+
+export interface SearchResult {
+  hits: SearchHit[]
+  /** More than 500 hits: the rest were cut. */
+  truncated: boolean
+  /** Places the account could not read. */
+  denied: number
+  /** The server-side 30 s limit ended the search. */
+  timedOut: boolean
+  command: string
+}
+
+/** Runs find or grep under q.dir; token names it for filesCancelSearch. */
+export const filesSearch = (
+  serverID: string,
+  q: SearchQuery,
+  token: string,
+): Promise<SearchResult> => App.FilesSearch(serverID, q, token) as Promise<SearchResult>
+
+export const filesCancelSearch = (token: string): Promise<void> => App.FilesCancelSearch(token)
+
+/** What the subfolders of one folder hold (internal/fs.FolderSizes). */
+export interface FolderSizes {
+  /** size is in bytes; atLeast when something inside could not be read or is on another disk. */
+  folders: { path: string; size: number; atLeast: boolean }[]
+  /** Folders that could not be opened, the measured one itself included. */
+  locked: string[]
+  /** Time ran out: a folder in neither list was not reached. */
+  partial: boolean
+}
+
+/** Runs du in dir, 30 s at most; token names it for filesCancelSearch. */
+export const filesFolderSizes = (
+  serverID: string,
+  dir: string,
+  token: string,
+): Promise<FolderSizes> => App.FilesFolderSizes(serverID, dir, token)

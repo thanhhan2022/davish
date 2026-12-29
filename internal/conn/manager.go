@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"strconv"
@@ -15,10 +16,13 @@ import (
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 
 	"davish/internal/apperr"
 	"davish/internal/events"
+	"davish/internal/platform"
 	"davish/internal/store"
+	"davish/internal/wol"
 )
 
 // State is a server's connection state, as shown in the UI.
@@ -38,6 +42,24 @@ type Status struct {
 	ServerID string        `json:"serverID"`
 	State    State         `json:"state"`
 	Error    *apperr.Error `json:"error,omitempty"`
+	// Detail is the technical cause of Error, home directory hidden, for
+	// the error dialog's "copy" box. Never a secret: causes here are SSH,
+	// key parsing and file errors.
+	Detail string `json:"detail,omitempty"`
+	// RemoveCommand is the ssh-keygen -R line that drops a stale OpenSSH
+	// known_hosts entry after a reinstall. Shown in the error dialog only:
+	// it names the host and the file, so it stays out of Detail and of the
+	// bug-report box, which must hold no host, user or path.
+	RemoveCommand string `json:"removeCommand,omitempty"`
+	// HostKeyRevoked is set when OpenSSH marked the key @revoked. No
+	// removal command is offered: dropping that line would undo a revocation.
+	HostKeyRevoked bool `json:"hostKeyRevoked,omitempty"`
+	// Platform is the server's OS once it is known; the UI greys out the
+	// apps that do not run there.
+	Platform platform.OS `json:"platform,omitempty"`
+	// Distro is the logo key of the server's system ("ubuntu", "windows"…)
+	// once it is known (platform.Distro).
+	Distro string `json:"distro,omitempty"`
 }
 
 // HostKeyPrompt is the conn:hostkey-prompt payload: the UI shows it and
@@ -71,6 +93,18 @@ type Options struct {
 	KeepaliveMisses   int           // default 3
 	BackoffMin        time.Duration // default 1s
 	BackoffMax        time.Duration // default 30s
+	// DetectPlatform asks a connected server what it runs; nil takes the
+	// real probe. Tests set it to make detection slow or instant.
+	DetectPlatform func(ctx context.Context, client *ssh.Client) platform.OS
+	// DetectDistro gives the logo key of a connected server whose OS is
+	// known; nil takes a read of /etc/os-release.
+	DetectDistro func(ctx context.Context, client *ssh.Client, os platform.OS) string
+	// AccessSigner gives the key and certificate a Davish Access login
+	// uses (access.Signer, ADR 0051); nil refuses such logins.
+	AccessSigner func(secrets SecretSource, serverID string, now time.Time) (ssh.Signer, error)
+	// Ready, when set, is told of each new connection once its system was
+	// asked for; distro is "" when unknown. It runs in the background.
+	Ready func(id, distro string)
 }
 
 func (o Options) withDefaults() Options {
@@ -102,10 +136,13 @@ type Manager struct {
 	stop context.CancelFunc
 	wg   sync.WaitGroup
 
-	// mu guards conns and pending.
+	// mu guards conns, pending and changed.
 	mu      sync.Mutex
 	conns   map[string]*link
 	pending map[string]pendingKey
+	// changed holds the key a server showed when it no longer matched the
+	// pinned one, until the person replaces it or gives up.
+	changed map[string]pendingKey
 }
 
 // link is one server's connection and the goroutine supervising it.
@@ -115,6 +152,15 @@ type link struct {
 	cancel context.CancelFunc
 	// sftp is opened on first use over client and dropped with it.
 	sftp *sftp.Client
+	// plat holds the server's OS. Detection runs in the background after
+	// the connection is reported up, and the answer survives reconnects,
+	// since the server stays the same machine.
+	plat *platform.Cell
+	// distro is the logo key found with plat; empty until it is known.
+	distro string
+	// sftpOnly is set when the server must never run a command. Detection,
+	// which opens a shell, stays off for the life of this link.
+	sftpOnly bool
 }
 
 // pendingKey is a host key shown to the user and not yet accepted.
@@ -126,7 +172,7 @@ type pendingKey struct {
 // NewManager wires the manager; call Close on shutdown.
 func NewManager(servers ServerSource, secrets SecretSource, hostKeys *HostKeys, emit Emitter, log *slog.Logger, opts Options) *Manager {
 	root, stop := context.WithCancel(context.Background())
-	return &Manager{
+	m := &Manager{
 		servers:  servers,
 		secrets:  secrets,
 		hostKeys: hostKeys,
@@ -137,7 +183,15 @@ func NewManager(servers ServerSource, secrets SecretSource, hostKeys *HostKeys, 
 		stop:     stop,
 		conns:    map[string]*link{},
 		pending:  map[string]pendingKey{},
+		changed:  map[string]pendingKey{},
 	}
+	if m.opts.DetectPlatform == nil {
+		m.opts.DetectPlatform = m.detectPlatform
+	}
+	if m.opts.DetectDistro == nil {
+		m.opts.DetectDistro = m.detectDistro
+	}
+	return m
 }
 
 // Connect opens the connection if it is not already up. It returns once
@@ -145,22 +199,42 @@ func NewManager(servers ServerSource, secrets SecretSource, hostKeys *HostKeys, 
 // The connection's lifetime hangs off the manager, not ctx: it must outlive
 // the call that opened it.
 func (m *Manager) Connect(ctx context.Context, id string) error { //nolint:contextcheck // see above
+	if srv, err := m.servers.Server(ctx, id); err == nil && srv.RDP() {
+		return apperr.New(apperr.InvalidInput, "an RDP server opens in Remote Desktop, not over SSH")
+	}
 	m.mu.Lock()
 	if l, ok := m.conns[id]; ok && l.state != StateFailed {
 		m.mu.Unlock()
 		return nil
 	}
 	lctx, cancel := context.WithCancel(m.root)
-	l := &link{state: StateConnecting, cancel: cancel}
+	l := &link{state: StateConnecting, cancel: cancel, plat: platform.NewCell()}
 	m.conns[id] = l
 	m.mu.Unlock()
 	m.publish(id, StateConnecting, nil)
 
-	client, err := m.dial(ctx, id)
+	// Disconnect cancels lctx, and that also ends a handshake still waiting
+	// on the agent: otherwise a Connect right after would put a second
+	// signing request in front of the agent while the first still waits
+	// (#332).
+	dctx, stopDial := context.WithCancel(ctx)
+	unhook := context.AfterFunc(lctx, stopDial) //nolint:contextcheck // lctx is the link's, so Disconnect reaches the dial; ctx still bounds it through dctx
+	client, err := m.dial(dctx, id)
+	unhook()
+	stopDial()
 	if err != nil {
 		cancel()
-		m.setFailed(id, l, err)
+		if !m.setFailed(id, l, err) {
+			return apperr.New(apperr.ConnNotConnected, "disconnected while connecting")
+		}
 		return err
+	}
+
+	// A lookup that fails is treated as a full login: refusing commands on
+	// a server we cannot see would hide a bug.
+	sftpOnly := false
+	if srv, err := m.servers.Server(ctx, id); err == nil {
+		sftpOnly = srv.SFTPOnly()
 	}
 
 	m.mu.Lock()
@@ -170,11 +244,31 @@ func (m *Manager) Connect(ctx context.Context, id string) error { //nolint:conte
 		return apperr.New(apperr.ConnNotConnected, "disconnected while connecting")
 	}
 	l.state, l.client = StateConnected, client
+	l.sftpOnly = sftpOnly
+	cell := l.plat
 	m.mu.Unlock()
+	if sftpOnly {
+		// An answer now, so WaitPlatform does not sit out the probe that
+		// this server must not run. Unknown is that answer: there is no OS
+		// to learn without a shell.
+		cell.Set(platform.Unknown)
+	}
+	// Connected first: a probe that hangs on a slow login shell must not
+	// hold up every connect. The OS follows in a second conn:status.
 	m.publish(id, StateConnected, nil)
-	m.log.Info("connected", "server", id)
+	m.log.Info("connected", "server", id, "sftpOnly", sftpOnly)
 
 	m.wg.Add(1)
+	if !sftpOnly {
+		m.wg.Add(1)
+		go m.detect(lctx, id, l, client, cell) //nolint:contextcheck // the link's context, not the caller's, which ends when Connect returns
+	} else if m.opts.Ready != nil {
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			m.opts.Ready(id, "")
+		}()
+	}
 	go func() {
 		defer m.wg.Done()
 		m.supervise(lctx, id, l, client)
@@ -182,30 +276,69 @@ func (m *Manager) Connect(ctx context.Context, id string) error { //nolint:conte
 	return nil
 }
 
+// SFTPOnly reports whether server id is saved as SFTP-only, so no command
+// may run on it. File operations that can be done with the SFTP subsystem
+// use this to stay off the shell.
+func (m *Manager) SFTPOnly(id string) bool { return m.sftpOnly(id) }
+
+// sftpOnly reports whether server id is saved as SFTP-only.
+func (m *Manager) sftpOnly(id string) bool {
+	srv, err := m.servers.Server(context.Background(), id)
+	return err == nil && srv.SFTPOnly()
+}
+
 // Disconnect closes the connection and stops reconnecting.
 func (m *Manager) Disconnect(id string) {
 	m.mu.Lock()
 	l, ok := m.conns[id]
 	delete(m.conns, id)
+	var client *ssh.Client
+	if ok {
+		// Read under the lock: supervise swaps l.client when the link
+		// drops or comes back.
+		client = l.client
+	}
 	m.mu.Unlock()
 	if !ok {
 		return
 	}
 	l.cancel()
-	if l.client != nil {
-		l.client.Close() //nolint:errcheck,gosec // closing anyway
+	if client != nil {
+		client.Close() //nolint:errcheck,gosec // closing anyway
 	}
 	m.publish(id, StateDisconnected, nil)
 }
 
-// Client returns the live client, or CONN_NOT_CONNECTED.
+// DisconnectAll disconnects every server and stops reconnecting them; the
+// Manager stays usable, unlike after Close.
+func (m *Manager) DisconnectAll() {
+	m.mu.Lock()
+	ids := make([]string, 0, len(m.conns))
+	for id := range m.conns {
+		ids = append(ids, id)
+	}
+	m.mu.Unlock()
+	for _, id := range ids {
+		m.Disconnect(id)
+	}
+}
+
+// Client returns the live client, or CONN_NOT_CONNECTED. An SFTP-only server
+// never hands its client out: every command, terminal and tunnel goes
+// through here, and none of them may open a session on that server.
+// The flag is the one Connect stored on the link. This is not a reason to
+// read servers.json; Monitor calls Client on every sample.
 func (m *Manager) Client(id string) (*ssh.Client, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if l, ok := m.conns[id]; ok && l.client != nil && l.state == StateConnected {
-		return l.client, nil
+	l, ok := m.conns[id]
+	if !ok || l.client == nil || l.state != StateConnected {
+		return nil, apperr.New(apperr.ConnNotConnected, "server is not connected")
 	}
-	return nil, apperr.New(apperr.ConnNotConnected, "server is not connected")
+	if l.sftpOnly {
+		return nil, apperr.New(apperr.SFTPOnly, "this server is SFTP-only and runs no commands")
+	}
+	return l.client, nil
 }
 
 // SFTP returns the server's shared SFTP client, opening it on first use.
@@ -223,13 +356,18 @@ func (m *Manager) SFTP(id string) (*sftp.Client, error) {
 		return sc, nil
 	}
 	client := l.client
+	sftpOnly := l.sftpOnly
 	m.mu.Unlock()
 
 	// Opening the subsystem is a round trip; do it outside the lock.
-	// Concurrent writes can land out of order if a transfer fails midway;
-	// that is safe because every write goes to a temporary file first.
-	sc, err := openSFTP(client, m.opts.DialTimeout*2)
+	// An SFTP-only server is not probed with a second session when the
+	// subsystem fails: that session would be another remote process, and
+	// ForceCommand internal-sftp would start sftp for it too.
+	sc, err := openSFTP(client, m.opts.DialTimeout*2, !sftpOnly)
 	if err != nil {
+		// Files and every app that reads files fail here; without this
+		// line the support log does not show it (#344).
+		m.log.Warn("sftp unavailable", "server", id, "err", err.Error())
 		return nil, err
 	}
 	m.mu.Lock()
@@ -265,20 +403,23 @@ func (m *Manager) SFTP(id string) (*sftp.Client, error) {
 // openSFTP starts the sftp subsystem within limit. sshd starts it through
 // the user's login shell, so a startup file that hangs would block it for
 // ever; past limit the caller gets CMD_TIMEOUT and a late client is closed.
-func openSFTP(client *ssh.Client, limit time.Duration) (*sftp.Client, error) {
+// probe, when set, opens one more session after a failure to tell a missing
+// subsystem from a connection that is gone. SFTP-only passes false: that
+// session is not a command, but it is still a session the server would start.
+func openSFTP(client *ssh.Client, limit time.Duration, probe bool) (*sftp.Client, error) {
 	type result struct {
 		sc  *sftp.Client
 		err error
 	}
 	done := make(chan result, 1)
 	go func() {
-		sc, err := sftp.NewClient(client, sftp.UseConcurrentWrites(true))
+		sc, err := startSFTP(client, probe)
 		done <- result{sc, err}
 	}()
 	select {
 	case r := <-done:
 		if r.err != nil {
-			return nil, apperr.Wrap(apperr.ConnNotConnected, "cannot open sftp", r.err)
+			return nil, r.err
 		}
 		return r.sc, nil
 	case <-time.After(limit):
@@ -289,6 +430,217 @@ func openSFTP(client *ssh.Client, limit time.Duration) (*sftp.Client, error) {
 		}()
 		return nil, apperr.New(apperr.CmdTimeout, "the server did not start sftp in time")
 	}
+}
+
+// startSFTP is sftp.NewClient with the session in our hands. It closes the
+// session when the subsystem fails, so a retry does not hold one of the
+// server's few sessions per connection (sftp.NewClient only does that itself
+// since pkg/sftp v1.13.13). It also tells a server without SFTP (turned off,
+// as QNAP QTS ships it, #344) from a connection that is gone. probe is false
+// for an SFTP-only server: the extra session that tells those two apart is
+// still a session, and that server must not be asked for one.
+func startSFTP(client *ssh.Client, probe bool) (*sftp.Client, error) {
+	s, err := client.NewSession()
+	if err != nil {
+		return nil, apperr.Wrap(apperr.ConnNotConnected, "cannot open sftp", err)
+	}
+	sc, err := sftpOver(s)
+	if err != nil {
+		s.Close() //nolint:errcheck,gosec // failed to start
+		if !probe {
+			return nil, apperr.Wrap(apperr.SFTPUnavailable, "the server did not start sftp", err)
+		}
+		return nil, sftpFailure(client, err)
+	}
+	go func() {
+		sc.Wait() //nolint:errcheck,gosec // only the end matters
+		s.Close() //nolint:errcheck,gosec // ended
+	}()
+	return sc, nil
+}
+
+func sftpOver(s *ssh.Session) (*sftp.Client, error) {
+	w, err := s.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	r, err := s.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := s.RequestSubsystem("sftp"); err != nil {
+		return nil, err
+	}
+	// Concurrent writes can land out of order if a transfer fails midway;
+	// that is safe because every write goes to a temporary file first.
+	return sftp.NewClientPipe(r, w, sftp.UseConcurrentWrites(true))
+}
+
+// sftpFailure names why SFTP did not start: when another session still
+// opens, the server is there and only SFTP is missing.
+func sftpFailure(client *ssh.Client, cause error) error {
+	s, err := client.NewSession()
+	if err != nil {
+		return apperr.Wrap(apperr.ConnNotConnected, "cannot open sftp", cause)
+	}
+	s.Close() //nolint:errcheck,gosec // only opened to see the connection lives
+	return apperr.Wrap(apperr.SFTPUnavailable, "the server did not start sftp", cause)
+}
+
+// Platform reports the server's OS without waiting: Unknown until detection
+// has finished (or when it learned nothing).
+func (m *Manager) Platform(id string) platform.OS {
+	m.mu.Lock()
+	l, ok := m.conns[id]
+	var cell *platform.Cell
+	if ok {
+		cell = l.plat
+	}
+	m.mu.Unlock()
+	if cell == nil {
+		return platform.Unknown
+	}
+	return cell.Get()
+}
+
+// WaitPlatform is Platform for callers that must choose commands by OS: it
+// waits for a detection still under way, at most as long as detection can
+// take. A server that is not connected, or whose OS stays unknown, gives
+// Unknown.
+func (m *Manager) WaitPlatform(ctx context.Context, id string) platform.OS {
+	m.mu.Lock()
+	l, ok := m.conns[id]
+	var cell *platform.Cell
+	if ok {
+		cell = l.plat
+	}
+	m.mu.Unlock()
+	if cell == nil {
+		return platform.Unknown
+	}
+	ctx, cancel := context.WithTimeout(ctx, platform.DetectTimeout+time.Second)
+	defer cancel()
+	return cell.Wait(ctx)
+}
+
+// macSaver remembers a server's MAC address for Wake-on-LAN. store.Store
+// does.
+type macSaver interface {
+	SetMAC(ctx context.Context, id, mac string) error
+}
+
+// distroSaver is what a ServerSource may also do: remember the logo key, so
+// the lists show it before the server has connected again. store.Store does.
+type distroSaver interface {
+	SetDistro(ctx context.Context, id, distro string) error
+}
+
+// detect runs in the background after a connection is reported up. It
+// always answers the cell, so no waiter is left hanging, and announces the
+// OS and the logo in a second conn:status when the connection it asked
+// about is still the current one.
+func (m *Manager) detect(ctx context.Context, id string, l *link, client *ssh.Client, cell *platform.Cell) {
+	defer m.wg.Done()
+	os := m.opts.DetectPlatform(ctx, client)
+	cell.Set(os)
+	if os == platform.Unknown {
+		if m.opts.Ready != nil && ctx.Err() == nil {
+			m.opts.Ready(id, "")
+		}
+		return
+	}
+	distro := m.opts.DetectDistro(ctx, client, os)
+
+	m.mu.Lock()
+	current := m.conns[id] == l && l.client == client && l.plat == cell
+	if current {
+		l.distro = distro
+	}
+	m.mu.Unlock()
+	if !current {
+		return
+	}
+	m.log.Info("platform detected", "server", id, "platform", os, "distro", distro)
+	if saver, ok := m.servers.(distroSaver); ok && distro != "" {
+		if err := saver.SetDistro(ctx, id, distro); err != nil {
+			m.log.Warn("could not save the distribution", "server", id, "err", err)
+		}
+	}
+	if m.opts.Ready != nil {
+		m.opts.Ready(id, distro)
+	}
+	if saver, ok := m.servers.(macSaver); ok && os == platform.Linux {
+		m.learnMAC(ctx, id, client, saver)
+	}
+	m.publish(id, StateConnected, nil)
+}
+
+// learnMAC reads the server's MAC address, read only, so it can be woken
+// later (internal/wol). A server that does not answer keeps the one known.
+func (m *Manager) learnMAC(ctx context.Context, id string, client *ssh.Client, saver macSaver) {
+	ctx, cancel := context.WithTimeout(ctx, platform.DetectTimeout)
+	defer cancel()
+	out, err := execOutput(ctx, client, wol.MACCommand)
+	if err != nil {
+		return
+	}
+	if mac := wol.MACOf(out); mac != "" {
+		if err := saver.SetMAC(ctx, id, mac); err != nil {
+			m.log.Warn("could not save the MAC address", "server", id, "err", err)
+		}
+	}
+}
+
+// detectDistro gives the logo key: Windows and macOS are known from the OS,
+// and a Linux says its distribution in os-release. A server that does not
+// answer in time is plain Linux, and still usable.
+func (m *Manager) detectDistro(ctx context.Context, client *ssh.Client, os platform.OS) string {
+	if key := platform.DistroForOS(os); key != "" {
+		return key
+	}
+	if os == platform.Linux {
+		ctx, cancel := context.WithTimeout(ctx, platform.DetectTimeout)
+		defer cancel()
+		out, err := execOutput(ctx, client, platform.DistroCommand)
+		if err != nil {
+			return platform.DistroLinux
+		}
+		return platform.Distro(out)
+	}
+	return ""
+}
+
+// detectPlatform asks the server what it runs. It never fails: a server
+// that does not answer in time is Unknown, and still usable.
+func (m *Manager) detectPlatform(ctx context.Context, client *ssh.Client) platform.OS {
+	return platform.Detect(ctx, platform.Probe{
+		Uname: func(ctx context.Context) (string, error) { return execOutput(ctx, client, "uname -s") },
+		Home: func(context.Context) (string, error) {
+			sc, err := openSFTP(client, platform.DetectTimeout, true)
+			if err != nil {
+				return "", err
+			}
+			defer sc.Close() //nolint:errcheck // probe only
+			return sc.RealPath(".")
+		},
+	})
+}
+
+// execOutput runs one command and returns its stdout, giving up when ctx
+// ends: closing the session unblocks a shell that never answers.
+func execOutput(ctx context.Context, client *ssh.Client, cmd string) (string, error) {
+	sess, err := client.NewSession()
+	if err != nil {
+		return "", err
+	}
+	defer sess.Close()                                      //nolint:errcheck // probe only
+	stop := context.AfterFunc(ctx, func() { sess.Close() }) //nolint:errcheck,gosec // unblocks Output
+	defer stop()
+	out, err := sess.Output(cmd)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	return string(out), err
 }
 
 // State reports a server's connection state.
@@ -304,6 +656,14 @@ func (m *Manager) State(id string) State {
 // AcceptHostKey pins the key the user approved and connects. fingerprint
 // must match the prompt, so a key swapped in the meantime is not trusted.
 func (m *Manager) AcceptHostKey(ctx context.Context, id, fingerprint string) error {
+	if err := m.TrustHostKey(id, fingerprint); err != nil {
+		return err
+	}
+	return m.Connect(ctx, id)
+}
+
+// TrustHostKey pins the key the user approved, without connecting.
+func (m *Manager) TrustHostKey(id, fingerprint string) error {
 	m.mu.Lock()
 	p, ok := m.pending[id]
 	delete(m.pending, id)
@@ -315,7 +675,55 @@ func (m *Manager) AcceptHostKey(ctx context.Context, id, fingerprint string) err
 		return err
 	}
 	m.log.Info("host key accepted", "server", id)
-	return m.Connect(ctx, id)
+	return nil
+}
+
+// HostKeyChange is what the server showed when its key no longer matched,
+// and the keys Davish has pinned for it: the person compares them before
+// anything is replaced.
+type HostKeyChange struct {
+	ServerID    string      `json:"serverID"`
+	Host        string      `json:"host"`
+	KeyType     string      `json:"keyType"`
+	Fingerprint string      `json:"fingerprint"`
+	Old         []PinnedKey `json:"old"`
+}
+
+// HostKeyChange returns the refused key of server id with the pinned ones it
+// would replace. It only reads.
+func (m *Manager) HostKeyChange(id string) (HostKeyChange, error) {
+	m.mu.Lock()
+	p, ok := m.changed[id]
+	m.mu.Unlock()
+	if !ok {
+		return HostKeyChange{}, apperr.New(apperr.ConnHostKeyUnknown, "no changed host key to show; connect again")
+	}
+	old, err := m.hostKeys.Pinned(p.addr)
+	if err != nil {
+		return HostKeyChange{}, err
+	}
+	return HostKeyChange{
+		ServerID: id, Host: p.addr, KeyType: p.key.Type(), Fingerprint: Fingerprint(p.key), Old: old,
+	}, nil
+}
+
+// ReplaceHostKey removes the pinned keys the person was shown (old) and pins
+// the refused key, only if both still match what HostKeyChange returned.
+func (m *Manager) ReplaceHostKey(id, fingerprint string, old []string) error {
+	m.mu.Lock()
+	p, ok := m.changed[id]
+	m.mu.Unlock()
+	if !ok || Fingerprint(p.key) != fingerprint {
+		return apperr.New(apperr.ConnHostKeyUnknown, "no matching changed host key")
+	}
+	if err := m.hostKeys.Replace(p.addr, old, p.key); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	delete(m.changed, id)
+	m.mu.Unlock()
+	m.log.Warn("host key replaced by the user", "server", id, "fingerprint", fingerprint)
+	return nil
 }
 
 // Close disconnects everything and waits for background work to stop.
@@ -336,7 +744,7 @@ func (m *Manager) Close() {
 // ctx is canceled or a reconnect fails in a way retrying cannot fix.
 func (m *Manager) supervise(ctx context.Context, id string, l *link, client *ssh.Client) {
 	for {
-		m.watch(ctx, client)
+		m.watch(ctx, client, !m.usesControl(ctx, id))
 		client.Close() //nolint:errcheck,gosec // already dead or unwanted
 		if ctx.Err() != nil {
 			return
@@ -362,35 +770,108 @@ func (m *Manager) supervise(ctx context.Context, id string, l *link, client *ssh
 			return
 		}
 		l.state, l.client = StateConnected, client
+		// A known OS carries over; an unknown one is asked again, unless
+		// this server must not run the probe.
+		var cell *platform.Cell
+		if srv, err := m.servers.Server(ctx, id); err == nil {
+			l.sftpOnly = srv.SFTPOnly()
+		}
+		if l.plat.Get() == platform.Unknown && !l.sftpOnly {
+			cell = platform.NewCell()
+			l.plat = cell
+		}
 		m.mu.Unlock()
 		m.publish(id, StateConnected, nil)
+		if cell != nil {
+			m.wg.Add(1)
+			go m.detect(ctx, id, l, client, cell)
+		}
 		m.log.Info("reconnected", "server", id)
 	}
 }
 
+// usesControl reports whether server id connects through an ssh control
+// socket (#240).
+func (m *Manager) usesControl(ctx context.Context, id string) bool {
+	srv, err := m.servers.Server(ctx, id)
+	return err == nil && srv.ControlPath != ""
+}
+
+// Probe sends one keepalive to every connected server that takes them and
+// closes a connection that does not answer within timeout, so its
+// supervisor reconnects at once instead of after KeepaliveMisses missed
+// keepalives (45 s by default). A phone calls it when its network changes
+// or Davish comes back to the front: a connection made over the old
+// network is usually dead by then. Connections through a control socket
+// are left alone (see watch); it returns without waiting for the answers.
+func (m *Manager) Probe(timeout time.Duration) {
+	type target struct {
+		id     string
+		client *ssh.Client
+	}
+	m.mu.Lock()
+	var targets []target
+	for id, l := range m.conns {
+		if l.state == StateConnected && l.client != nil {
+			targets = append(targets, target{id, l.client})
+		}
+	}
+	m.mu.Unlock()
+	for _, t := range targets {
+		if m.usesControl(m.root, t.id) {
+			continue
+		}
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			if !keepalive(t.client, timeout) {
+				m.log.Warn("connection did not answer a probe", "server", t.id)
+				t.client.Close() //nolint:errcheck,gosec // its supervisor reconnects
+			}
+		}()
+	}
+}
+
 // watch returns when the client closes, misses too many keepalives, or ctx
-// is canceled.
-func (m *Manager) watch(ctx context.Context, client *ssh.Client) {
+// is canceled. With keepalives false it only waits for the client to close:
+// through a control socket OpenSSH's mux proxy does not forward
+// keepalive@openssh.com and drops the connection that sent it, so each
+// keepalive would end the connection (#301). The master looks after the
+// server's liveness (ServerAliveInterval), and one that goes away closes
+// the socket, which ends the client.
+func (m *Manager) watch(ctx context.Context, client *ssh.Client, keepalives bool) {
 	closed := make(chan struct{})
 	go func() {
 		client.Wait() //nolint:errcheck,gosec // only the end matters
 		close(closed)
 	}()
-	tick := time.NewTicker(m.opts.KeepaliveInterval)
-	defer tick.Stop()
-	misses := 0
+	watchLoop(ctx, closed, keepalives, m.opts.KeepaliveInterval, m.opts.KeepaliveMisses,
+		func() bool { return keepalive(client, m.opts.KeepaliveInterval) })
+}
+
+// watchLoop waits for closed or ctx, and, when keepalives is set, calls ping
+// every interval and returns after misses failures in a row.
+func watchLoop(ctx context.Context, closed <-chan struct{}, keepalives bool, interval time.Duration, misses int, ping func() bool) {
+	// A nil channel never fires: no keepalives.
+	var ticks <-chan time.Time
+	if keepalives {
+		tick := time.NewTicker(interval)
+		defer tick.Stop()
+		ticks = tick.C
+	}
+	missed := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-closed:
 			return
-		case <-tick.C:
-			if keepalive(client, m.opts.KeepaliveInterval) {
-				misses = 0
+		case <-ticks:
+			if ping() {
+				missed = 0
 				continue
 			}
-			if misses++; misses >= m.opts.KeepaliveMisses {
+			if missed++; missed >= misses {
 				return
 			}
 		}
@@ -442,18 +923,87 @@ const maxJumps = 8
 // dial opens one SSH connection to the server, through its jump chain if it
 // has one.
 func (m *Manager) dial(ctx context.Context, id string) (*ssh.Client, error) {
-	return m.dialVia(ctx, id, id, 0)
+	client, err := m.dialVia(ctx, id, id, 0, nil)
+	if err == nil || !handshakeAborted(err) {
+		return client, err
+	}
+	// The server hung up during the key exchange. That is what an old sshd
+	// does when the client picks a cipher it announces but was built without
+	// — so try again in OpenSSH's own order, which reaches the AES-CTR such a
+	// server can actually do. Servers that work with Go's order never come
+	// here, and nothing else is retried: a wrong password, an unreachable
+	// host or an unconfirmed host key must fail as it did.
+	m.log.Info("the server aborted the handshake; retrying in OpenSSH's cipher order",
+		"server", id, "err", err)
+	return m.dialVia(ctx, id, id, 0, transportCiphers)
+}
+
+// handshakeAborted tells a failed key exchange from everything else: the
+// server hangs up before any authentication is tried, or Go reports the
+// handshake itself as failed.
+func handshakeAborted(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) {
+		return true
+	}
+	return strings.Contains(err.Error(), "ssh: handshake failed")
+}
+
+// CheckKeyLogin logs in to server id over a new connection with its key
+// only, never a password (a key server's auth methods hold none), and closes it
+// at once. Turning password logins
+// off uses it before and after the change (ADR 0029). It does not touch
+// the open connection.
+func (m *Manager) CheckKeyLogin(ctx context.Context, id string) error {
+	srv, err := m.servers.Server(ctx, id)
+	if err != nil {
+		return err
+	}
+	if srv.Auth == store.AuthPassword {
+		return apperr.New(apperr.InvalidInput, "this server logs in with a password, not a key")
+	}
+	if srv.ControlPath != "" {
+		return apperr.New(apperr.InvalidInput, "a control socket reuses an open connection, so a key login cannot be tried")
+	}
+	c, err := m.dial(ctx, id)
+	if err != nil {
+		return err
+	}
+	return c.Close()
+}
+
+// transportCiphers is what a dial offers, in OpenSSH's own preference order.
+// Go's default puts AES-GCM first, which some old servers cannot survive:
+// OpenSSH 6.2 lists aes*-gcm@openssh.com in its key exchange proposal, but
+// where it was built against an OpenSSL older than 1.0 nothing implements
+// those names, and sshd aborts the handshake instead of falling back to a
+// cipher it can do ("fatal: matching cipher is not supported", kex.c
+// choose_enc). A client that picks GCM first never reaches the AES-CTR such a
+// server can use, so CTR comes first, as it does in ssh(1).
+var transportCiphers = []string{
+	ssh.CipherChaCha20Poly1305,
+	ssh.CipherAES128CTR,
+	ssh.CipherAES192CTR,
+	ssh.CipherAES256CTR,
+	ssh.CipherAES128GCM,
+	ssh.CipherAES256GCM,
 }
 
 // dialVia connects to server id on behalf of target: a hop's unknown host
 // key is shown as target's prompt, and approving it reconnects target.
 // Every hop is a fresh connection with its own host key check and auth.
-func (m *Manager) dialVia(ctx context.Context, target, id string, depth int) (*ssh.Client, error) {
+func (m *Manager) dialVia(ctx context.Context, target, id string, depth int, ciphers []string) (*ssh.Client, error) {
 	srv, err := m.servers.Server(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	auth, release, err := m.authMethods(srv)
+	if srv.ControlPath != "" {
+		return m.dialControl(ctx, srv)
+	}
+	watch := &signWatch{}
+	auth, release, err := m.authMethods(srv, watch)
 	if err != nil {
 		return nil, err
 	}
@@ -475,39 +1025,122 @@ func (m *Manager) dialVia(ctx context.Context, target, id string, depth int) (*s
 		HostKeyCallback:   check,
 		HostKeyAlgorithms: algos,
 		Timeout:           m.opts.DialTimeout,
+		BannerCallback:    m.loginBanner(target, addr, watch),
+	}
+	if len(ciphers) > 0 {
+		cfg.Ciphers = ciphers
 	}
 
 	var jump *ssh.Client
 	var nc net.Conn
-	if srv.JumpID != "" {
+	var proxy *proxyConn
+	switch {
+	case srv.JumpID != "":
 		if depth >= maxJumps {
 			return nil, apperr.New(apperr.InvalidInput, "jump chain is too long or loops")
 		}
-		if jump, err = m.dialVia(ctx, target, srv.JumpID, depth+1); err != nil {
+		// The hop opens a forwarded connection, which an SFTP-only account
+		// (ForceCommand internal-sftp) does not provide. Say so here instead
+		// of failing later as "unreachable".
+		if hop, herr := m.servers.Server(ctx, srv.JumpID); herr == nil && hop.SFTPOnly() {
+			return nil, apperr.New(apperr.InvalidInput, "an SFTP-only server cannot be a jump host")
+		}
+		if jump, err = m.dialVia(ctx, target, srv.JumpID, depth+1, ciphers); err != nil {
 			return nil, err
 		}
 		if nc, err = jump.DialContext(ctx, "tcp", addr); err != nil {
 			jump.Close() //nolint:errcheck,gosec // unusable hop
 			return nil, apperr.Wrap(apperr.ConnUnreachable, "cannot reach the server through its jump host", err)
 		}
-	} else {
+	case srv.ProxyCommand != "":
+		// The command owns how the server is reached; the handshake that
+		// follows is the normal one, over its stdin and stdout.
+		if proxy, err = dialProxy(srv); err != nil {
+			// A refusal keeps its own code (unconfirmed, unsafe value); only
+			// a command that could not start is "unreachable".
+			var ae *apperr.Error
+			if errors.As(err, &ae) {
+				return nil, err
+			}
+			return nil, apperr.Wrap(apperr.ConnUnreachable, "cannot start the proxy command", err)
+		}
+		nc = proxy
+	default:
 		d := net.Dialer{Timeout: m.opts.DialTimeout}
 		if nc, err = d.DialContext(ctx, "tcp", addr); err != nil {
 			return nil, apperr.Wrap(apperr.ConnUnreachable, "cannot reach the server", err)
 		}
 	}
 	// Bound the handshake too; a silent server must not hang the UI. A
-	// tunneled conn has no deadlines, so close it instead.
-	timer := time.AfterFunc(m.opts.DialTimeout, func() { nc.Close() }) //nolint:errcheck,gosec // aborting
+	// tunneled conn has no deadlines, so close it instead. If the user
+	// raised DAVISH_AGENT_WAIT for a vault or Touch ID prompt, let the
+	// handshake wait at least that long too.
+	handshakeTimeout := m.opts.DialTimeout
+	if srv.Auth == store.AuthAgent || srv.Auth == store.AuthKey {
+		if wait, ok := agentWaitOverride(); ok && wait > handshakeTimeout {
+			handshakeTimeout = wait
+		}
+	}
+	// While the SSH agent signs the login the person may be answering its
+	// prompt (Bitwarden's "Confirm SSH key usage"), which takes longer than
+	// a server needs to answer: the clock waits for that (#168).
+	signMax := max(agentSignWait, handshakeTimeout)
+	stopTimer := watch.guard(handshakeTimeout, signMax, func() { nc.Close() }) //nolint:errcheck,gosec // aborting
+	// A canceled ctx (Disconnect) ends the handshake, agent prompt and all:
+	// a signature the agent is still waiting on holds the handshake until
+	// the agent's connection is closed too, not just the server's.
+	stopCancel := context.AfterFunc(ctx, func() {
+		nc.Close() //nolint:errcheck,gosec // aborting
+		release()
+	})
 	c, chans, reqs, err := ssh.NewClientConn(nc, addr, cfg)
-	if !timer.Stop() && err == nil { // timed out just as the handshake finished
+	if !stopCancel() && err == nil { // canceled just as the handshake finished
+		c.Close() //nolint:errcheck,gosec // already closed underneath
+		err = ctx.Err()
+	}
+	if !stopTimer() && err == nil { // timed out just as the handshake finished
 		c.Close() //nolint:errcheck,gosec // already closed underneath
 		err = errors.New("ssh handshake timed out")
 	}
 	if err != nil {
+		// Asked before the connection is closed: closing it ends the proxy,
+		// and what it did then is not what went wrong.
+		var why string
+		if proxy != nil {
+			why = proxy.explainAfter(err)
+		}
 		nc.Close() //nolint:errcheck,gosec // handshake failed
 		if jump != nil {
 			jump.Close() //nolint:errcheck,gosec // unusable hop
+		}
+		if why != "" {
+			// A tunnel that died takes the blame when it has something to
+			// confess; a live one stays out of the report.
+			err = &proxyError{err: err, why: why}
+		}
+		if ctx.Err() != nil {
+			// Disconnected or shut down: not the agent's or the server's fault.
+			return nil, apperr.Wrap(apperr.ConnNotConnected, "connecting was canceled", ctx.Err())
+		}
+		if watch.loginCheckExpired() {
+			m.log.Warn("the sign-in the server asked for did not finish in time", "server", target, "host", addr, "waited", loginCheckWait.String())
+			return nil, apperr.New(apperr.ConnLoginCheckTimeout, "the sign-in the server asked for did not finish in time")
+		}
+		if watch.timedOut() {
+			m.log.Warn("ssh agent did not sign in time", "server", target, "waited", signMax.String())
+			return nil, apperr.New(apperr.ConnAgentSignTimeout, "the SSH agent did not sign the login in time")
+		}
+		if watch.signFailed() && !res.changed && res.unknown == nil {
+			// The agent was asked to sign and did not: a login the person
+			// refused, or a prompt that never appeared. "Unreachable" would
+			// send them looking at the network (#332).
+			m.log.Warn("ssh agent did not sign the login", "server", target)
+			return nil, apperr.Wrap(apperr.ConnAgentSignFailed, "the SSH agent did not sign the login", err)
+		}
+		if watch.noKeys && !res.changed && res.unknown == nil && strings.Contains(err.Error(), "unable to authenticate") {
+			// Only "none" was tried and the server wants a key: say there
+			// is none here, not that the login failed.
+			return nil, apperr.New(apperr.ConnAgentUnavailable, "no SSH agent keys and no default key in ~/.ssh")
 		}
 		return nil, m.handshakeError(target, addr, &res, err)
 	}
@@ -523,10 +1156,78 @@ func (m *Manager) dialVia(ctx context.Context, target, id string, depth int) (*s
 	return client, nil
 }
 
+// loginCheckWait is how long a login waits once the server has sent a
+// sign-in link: time to switch to the browser, sign in and approve.
+var loginCheckWait = 5 * time.Minute
+
+// loginBanner handles a banner the server sends during login. One with an
+// https link is a sign-in the server waits for (Tailscale SSH in check
+// mode, #432): the UI is told so it can show the link, and the handshake
+// waits for the person instead of closing after the base budget. Any other
+// banner (a legal notice) is ignored, as before. The link is not logged: it
+// can carry a one-time sign-in token.
+func (m *Manager) loginBanner(target, addr string, watch *signWatch) ssh.BannerCallback {
+	return func(msg string) error {
+		link := loginLink(msg)
+		if link == "" {
+			return nil
+		}
+		watch.holdFor(loginCheckWait)
+		m.log.Info("the server sent a sign-in link during login; waiting for the person", "server", target, "host", addr)
+		m.emit.Emit(events.ConnLoginCheck, LoginCheck{
+			ServerID: target, Host: addr, Message: cleanBanner(msg), URL: link,
+		})
+		return nil
+	}
+}
+
+// opensshRefusal carries a ConnHostKeyOpenSSH error plus what the dialog
+// may show. The command names the host and the known_hosts path, so it
+// stays off the bug-report fields (Error.Message and Status.Detail).
+type opensshRefusal struct {
+	err     error
+	remove  string
+	revoked bool
+}
+
+func (e *opensshRefusal) Error() string { return e.err.Error() }
+func (e *opensshRefusal) Unwrap() error { return e.err }
+
+// opensshRemoveCommand is the line a person copies to drop a stale OpenSSH
+// known_hosts entry after a reinstall. Double quotes match OpenSSH's own
+// examples and work in PowerShell, Command Prompt and a POSIX shell.
+func opensshRemoveCommand(addr, file string) string {
+	return fmt.Sprintf(`ssh-keygen -R "%s" -f "%s"`, knownhosts.Normalize(lowerHost(addr)), file)
+}
+
 func (m *Manager) handshakeError(id, addr string, res *hostKeyResult, err error) error {
 	switch {
 	case res.changed:
-		m.log.Warn("host key changed, refusing", "server", id)
+		entry := fmt.Sprintf("%s:%d", res.fromFile, res.fromLine)
+		var remove string
+		switch {
+		case res.revoked:
+			m.log.Warn("host key is revoked in OpenSSH's known_hosts, refusing", "server", id, "entry", entry)
+		case res.fromFile != "":
+			remove = opensshRemoveCommand(addr, res.fromFile)
+			m.log.Warn("host key differs from OpenSSH's known_hosts, refusing; if the server was reinstalled, remove the entry",
+				"server", id, "entry", entry, "remove", remove)
+		default:
+			m.log.Warn("host key changed, refusing", "server", id)
+		}
+		// Only a key Davish's own file refused can be replaced from the
+		// dialog: Replace writes that file, never OpenSSH's, so a refusal by
+		// OpenSSH's file gets its own code and the dialog offers no replace.
+		if res.presented == nil {
+			return &opensshRefusal{
+				err:     apperr.New(apperr.ConnHostKeyOpenSSH, "OpenSSH's known_hosts refuses the host key"),
+				remove:  remove,
+				revoked: res.revoked,
+			}
+		}
+		m.mu.Lock()
+		m.changed[id] = pendingKey{addr: addr, key: res.presented}
+		m.mu.Unlock()
 		return apperr.New(apperr.ConnHostKeyChanged, "host key changed")
 	case res.unknown != nil:
 		m.mu.Lock()
@@ -543,25 +1244,58 @@ func (m *Manager) handshakeError(id, addr string, res *hostKeyResult, err error)
 		m.log.Warn("auth failed", "server", id)
 		return apperr.Wrap(apperr.ConnAuthFailed, "authentication failed", err)
 	}
+	// Without this line a handshake that fails for any other reason leaves
+	// nothing in the log (#168).
+	m.log.Warn("ssh handshake failed", "server", id, "err", forLog(err, err.Error()))
 	return apperr.Wrap(apperr.ConnUnreachable, "ssh handshake failed", err)
 }
 
-func (m *Manager) setFailed(id string, l *link, err error) {
+// setFailed marks l failed and says so, unless l is no longer the server's
+// link (disconnected, or replaced by a newer Connect): then the failure is
+// old news and must not overwrite the newer state. It reports whether l was
+// current.
+func (m *Manager) setFailed(id string, l *link, err error) bool {
 	m.mu.Lock()
-	if m.conns[id] == l {
+	current := m.conns[id] == l
+	if current {
 		l.state, l.client, l.sftp = StateFailed, nil, nil
 	}
 	m.mu.Unlock()
-	m.publish(id, StateFailed, err)
+	if current {
+		m.publish(id, StateFailed, err)
+	}
+	return current
 }
 
 func (m *Manager) publish(id string, state State, err error) {
 	st := Status{ServerID: id, State: state}
+	if state == StateConnected {
+		if os := m.Platform(id); os != platform.Unknown {
+			st.Platform = os
+		}
+		m.mu.Lock()
+		if l, ok := m.conns[id]; ok {
+			st.Distro = l.distro
+		}
+		m.mu.Unlock()
+	}
 	if err != nil {
 		if f, ok := apperr.Format(err).(*apperr.Error); ok {
 			st.Error = f
 		}
-		m.log.Info("connection state", "server", id, "state", state, "err", fmt.Sprint(st.Error.Code))
+		st.Detail = apperr.Detail(err)
+		var refused *opensshRefusal
+		if errors.As(err, &refused) {
+			st.RemoveCommand = refused.remove
+			st.HostKeyRevoked = refused.revoked
+		}
+		// A failed login logs only its result (.claude/docs/SECURITY.md); other
+		// causes are kept, or a support log could not explain them.
+		if st.Error.Code == apperr.ConnAuthFailed {
+			m.log.Info("connection state", "server", id, "state", state, "err", fmt.Sprint(st.Error.Code))
+		} else {
+			m.log.Warn("connection state", "server", id, "state", state, "err", fmt.Sprint(st.Error.Code), "detail", forLog(err, st.Detail))
+		}
 	}
 	m.emit.Emit(events.ConnStatus, st)
 }

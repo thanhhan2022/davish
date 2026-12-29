@@ -7,6 +7,8 @@
   import { appLock } from '../stores/lock.svelte'
   import { notifications } from '../stores/notifications.svelte'
   import DavishMark from '../ui/DavishMark.svelte'
+  import ProfileAvatar from '../ui/ProfileAvatar.svelte'
+  import { profile } from '../stores/profile.svelte'
   import Icon from '../ui/Icon.svelte'
 
   let now = $state(new Date())
@@ -16,6 +18,9 @@
   let shake = $state(false)
   let resetting = $state(false)
   let input = $state<HTMLInputElement>()
+  // A phone unlocks with a fingerprint, and its keyboard would cover the
+  // fingerprint sheet: it opens only when the password field is tapped.
+  const isPhone = import.meta.env.MODE === 'mobile'
   let root = $state<HTMLElement>()
   // Notifications that came in while locked show only as a count.
   const seen = untrack(() => notifications.unread)
@@ -35,7 +40,8 @@
   // reads busy before its first await, so it must stay untracked or a
   // cancel (busy -> false) re-runs the effect and reopens the sheet forever.
   $effect(() => {
-    requestAnimationFrame(() => input?.focus())
+    if (!isPhone || !untrack(() => appLock.state.biometric))
+      requestAnimationFrame(() => input?.focus())
     untrack(() => {
       if (appLock.state.biometric) void touchID()
     })
@@ -50,7 +56,7 @@
     } catch (e) {
       // Cancelling the sheet is not worth a message; a real failure is.
       if (toUserError(e).code !== 'LOCK_BIOMETRIC_FAILED') error = toUserError(e).message
-      input?.focus()
+      if (!isPhone) input?.focus()
     } finally {
       busy = false
     }
@@ -117,7 +123,13 @@
   </div>
 
   <div class="card">
-    <DavishMark size={56} />
+    {#if profile.name || profile.avatar}
+      <!-- Like the macOS login window: whose session this is. -->
+      <ProfileAvatar size={64} />
+      {#if profile.name}<p class="who">{profile.name}</p>{/if}
+    {:else}
+      <DavishMark size={56} />
+    {/if}
     <h1>{t.lock.title}</h1>
 
     {#if resetting}
@@ -156,7 +168,11 @@
       {#if appLock.state.biometric}
         <button type="button" class="touch" disabled={busy} onclick={touchID}>
           <Icon name="fingerprint" size={22} />
-          <span>{t.lock.touchID}</span>
+          <span
+            >{#if isPhone}{#await import('../../mobile/BiometryText.svelte') then m}<m.default
+                  part="button"
+                />{/await}{:else}{t.lock.touchID}{/if}</span
+          >
         </button>
       {/if}
       <button type="button" class="link" onclick={() => (resetting = true)}>{t.lock.forgot}</button>
@@ -172,6 +188,16 @@
 </div>
 
 <style>
+  .who {
+    margin: 2px 0 -4px;
+    font-size: var(--text-lg);
+    font-weight: 600; /* A long name without spaces must not push past the screen's edge. */
+    max-width: min(420px, 80vw);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .lock {
     position: fixed;
     inset: 0;

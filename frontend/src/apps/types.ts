@@ -1,5 +1,6 @@
 import type { Component } from 'svelte'
 
+import type { Platform } from '../lib/api/servers'
 import type { IconName } from '../lib/ui/icons'
 import type { WindowState } from '../lib/wm/windowManager.svelte'
 
@@ -20,11 +21,18 @@ export type AppId =
   | 'security'
   | 'browser'
   | 'editor'
+  | 'viewer'
   | 'settings'
   | 'transfers'
   | 'audit'
   | 'deploy'
   | 'database'
+  | 'ollama'
+  | 'servers'
+  | 'snippets'
+  | 'widgets'
+  | 'assistant'
+  | 'access'
 
 export interface AppProps {
   win: WindowState
@@ -45,4 +53,24 @@ export interface AppDef {
    * (the Editor's files) or do not belong to one server (Settings).
    */
   layout?: boolean
+  /**
+   * The server operating systems the app works on. Left out, it needs POSIX
+   * tools (Linux or macOS); a server whose OS is not known yet gets every app.
+   */
+  platforms?: Platform[]
+  /**
+   * True when the app works on an SFTP-only server: it uses SFTP, or it
+   * never talks to the server. Left out, the app needs a shell.
+   */
+  sftp?: boolean
+  /**
+   * True when the app is local and can show while a Remote Desktop server
+   * is selected. Left out, the app needs SSH, which an RDP server does not open.
+   */
+  rdp?: boolean
+  /**
+   * True when a server may have more than one window of the app, opened with
+   * New Window (#557). Left out, the app has one window per server.
+   */
+  multiWindow?: boolean
 }

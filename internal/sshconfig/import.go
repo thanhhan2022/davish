@@ -67,6 +67,12 @@ func Import(ctx context.Context, saver Saver, hosts []Host, aliases []string, lo
 		if !ok {
 			return im.added, apperr.New(apperr.NotFound, fmt.Sprintf("host %q is not in ~/.ssh/config", a))
 		}
+		if h.GitOnly {
+			// A Git remote has no shell: imported, it would sit in the list
+			// unable to connect, which is what a person would then delete.
+			return im.added, apperr.New(apperr.InvalidInput,
+				fmt.Sprintf("%s is a Git remote, not a server: ssh there runs Git and has no shell to open", h.HostName))
+		}
 		if _, err := im.ensure(h, 0); err != nil {
 			return im.added, err
 		}
@@ -85,6 +91,9 @@ func (im *importer) ensure(h Host, depth int) (string, error) {
 	}
 	jumpID := ""
 	if h.ProxyJump != "" {
+		// ssh lets ProxyJump win over ProxyCommand (it becomes one itself);
+		// a server saved with both would be refused.
+		h.ProxyCommand = ""
 		hops, err := ParseJump(h.ProxyJump)
 		if err != nil {
 			return "", apperr.Wrap(apperr.InvalidInput, "cannot read ProxyJump", err)
@@ -94,6 +103,7 @@ func (im *importer) ensure(h Host, depth int) (string, error) {
 			hh := im.hopHost(hop)
 			if jumpID != "" {
 				hh.ProxyJump = ""
+				hh.ProxyCommand = ""
 			}
 			id, err := im.ensureVia(hh, jumpID, depth+1)
 			if err != nil {
@@ -137,16 +147,29 @@ func (im *importer) hopHost(hop Hop) Host {
 }
 
 func (im *importer) save(h Host, jumpID string) (string, error) {
+	if h.User == "" {
+		// Like ssh: no user means the local one (PuTTY and FinalShell
+		// sessions often name none).
+		h.User = im.user
+	}
+	name := h.Alias
+	if h.Name != "" {
+		name = h.Name
+	}
 	srv := store.Server{
-		Name:   h.Alias,
-		Host:   h.HostName,
-		Port:   h.Port,
-		User:   h.User,
-		Auth:   store.AuthAgent,
-		JumpID: jumpID,
+		Name:         name,
+		Group:        h.Group,
+		Host:         h.HostName,
+		Port:         h.Port,
+		User:         h.User,
+		Auth:         store.AuthAgent,
+		JumpID:       jumpID,
+		ProxyCommand: h.ProxyCommand,
 	}
 	if h.IdentityFile != "" {
 		srv.Auth, srv.KeyPath = store.AuthKey, h.IdentityFile
+	} else if h.AskPassword {
+		srv.Auth = store.AuthPassword
 	}
 	saved, err := im.saver.Save(im.ctx, srv)
 	if err != nil {

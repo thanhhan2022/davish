@@ -2,20 +2,19 @@
   import { untrack } from 'svelte'
 
   import { lastDir } from '../../apps/files/memory'
-  import { dockApps, getApp } from '../../apps/registry'
-  import { backend as dockerBackend } from '../../apps/docker/backend'
-  import { backend as packagesBackend } from '../../apps/packages/backend'
-  import { backend as servicesBackend } from '../../apps/services/backend'
+  import { availableOn, dockApps, getApp } from '../../apps/registry'
+  import { visibleOn } from '../../apps/snippets/snippets'
   import { filesStat } from '../api/files'
   import { hasRuntime } from '../api/runtime'
   import { t } from '../i18n'
   import { servers } from '../stores/servers.svelte'
+  import { snippets } from '../stores/snippets.svelte'
   import { ui } from '../stores/ui.svelte'
   import AppIcon from '../ui/AppIcon.svelte'
   import Icon from '../ui/Icon.svelte'
   import type { IconName } from '../ui/icons'
   import { portal } from '../ui/portal'
-  import { openFileInEditor, openFilesAt, openSelected, openTerminalAt } from '../wm/intents.svelte'
+  import { openFileInEditor, openFilesAt, openSelected, typeOwnCommand } from '../wm/intents.svelte'
   import { wm } from '../wm/windowManager.svelte'
   import { type Candidate, intent, rank } from './search'
 
@@ -51,28 +50,45 @@
       ui.spotlightSeed = ''
       index = 0
       requestAnimationFrame(() => input?.focus())
-      if (!connected) return
+      if (!connected || servers.sftpOnly(serverID)) {
+        units = []
+        containers = []
+        programs = []
+        return
+      }
       const id = serverID
-      servicesBackend.list(id).then(
-        (u) => id === serverID && (units = u),
-        () => (units = []),
-      )
-      dockerBackend.list(id).then(
-        (c) => id === serverID && (containers = c),
-        () => (containers = []),
-      )
-      packagesBackend.apps(id).then(
-        (a) => id === serverID && (programs = a),
-        () => (programs = []),
-      )
+      // Loaded on first open: the backends carry the preview's demo data,
+      // which the first screen has no use for.
+      import('../../apps/services/backend')
+        .then(({ backend }) => backend.list(id))
+        .then(
+          (u) => id === serverID && (units = u),
+          () => (units = []),
+        )
+      import('../../apps/docker/backend')
+        .then(({ backend }) => backend.list(id))
+        .then(
+          (c) => id === serverID && (containers = c),
+          () => (containers = []),
+        )
+      import('../../apps/packages/backend')
+        .then(({ backend }) => backend.apps(id))
+        .then(
+          (a) => id === serverID && (programs = a),
+          () => (programs = []),
+        )
     })
   })
 
   function appItems(): Item[] {
-    const extra = ['deploy', 'database', 'audit', 'transfers']
+    const extra = ['deploy', 'database', 'ollama', 'audit', 'transfers']
       .map((id) => getApp(id))
       .filter((a) => a !== undefined)
-    return [...dockApps, ...extra].map((a) => ({
+    return availableOn(
+      [...dockApps, ...extra],
+      servers.platformOf(serverID),
+      servers.protocolOf(serverID),
+    ).map((a) => ({
       kind: 'app',
       id: a.id,
       label: a.label,
@@ -119,8 +135,19 @@
         id: want.command,
         label: t.spotlight.typeCommand(want.command),
         icon: 'terminal',
-        run: () => openTerminalAt(serverID, undefined, want.command),
+        run: () => typeOwnCommand(serverID, want.command),
       })
+    // Saved commands are typed at the prompt, never run (.claude/docs/SECURITY.md).
+    if (connected)
+      for (const s of visibleOn(snippets.list, serverID))
+        all.push({
+          kind: 'snippet',
+          id: s.id,
+          label: s.name,
+          detail: s.command,
+          icon: 'terminal',
+          run: () => typeOwnCommand(serverID, s.command),
+        })
     for (const u of units)
       all.push({
         kind: 'service',
@@ -366,7 +393,10 @@
     color: var(--fg-on-accent);
   }
 
+  /* The name keeps its width; a long description gives way first. */
   .label {
+    flex-shrink: 0;
+    max-width: 65%;
     font-weight: 500;
     white-space: nowrap;
     overflow: hidden;
@@ -374,6 +404,7 @@
   }
 
   .detail {
+    min-width: 0;
     margin-left: auto;
     padding-left: 12px;
     font-size: var(--text-xs);

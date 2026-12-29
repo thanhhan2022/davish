@@ -5,34 +5,67 @@ import {
   AUDIT_SIZE,
   BROWSER_SIZE,
   DISK_SIZE,
+  DOCKER_SIZE,
   EDITOR_SIZE,
   FILES_SIZE,
   LOGS_SIZE,
+  SERVERS_SIZE,
   SERVICES_SIZE,
+  SNIPPETS_SIZE,
+  WIDGETS_SIZE,
+  DATABASE_SIZE,
   TERMINAL_SIZE,
   TRANSFERS_SIZE,
+  VIEWER_SIZE,
 } from '../lib/wm/intents.svelte'
+import type { Platform, ServerProtocol } from '../lib/api/servers'
 import type { AppDef, AppId, AppProps } from './types'
+
+/** Apps that only need SSH and SFTP, so any server will do. */
+const EVERYWHERE: Platform[] = ['linux', 'windows', 'darwin', 'freebsd']
+
+/**
+ * What an app without `platforms` runs on: servers with POSIX tools. A macOS
+ * server keeps every app it had before Windows support; only a Windows
+ * server, which has no sh, is held to an explicit list.
+ */
+const POSIX: Platform[] = ['linux', 'darwin']
+
+/**
+ * Apps that only need the base system and POSIX tools, so a FreeBSD server
+ * gets them too: crontab, ~/.ssh over SFTP, git, the sqlite3 shell and log
+ * files. The ones built around systemd, apt, docker, `ss`, GNU du or Debian's
+ * nginx layout stay out — those were checked against a FreeBSD box rather than
+ * assumed.
+ */
+const POSIX_FREEBSD: Platform[] = ['linux', 'darwin', 'freebsd']
 
 export const apps: AppDef[] = [
   {
     id: 'terminal',
+    platforms: EVERYWHERE,
     label: t.apps.terminal,
     icon: 'terminal',
     theme: 'dark',
     size: TERMINAL_SIZE,
+    multiWindow: true,
     load: () => import('./terminal/TerminalApp.svelte'),
   },
   {
     id: 'files',
+    platforms: EVERYWHERE,
+    sftp: true,
     label: t.apps.files,
     icon: 'files',
     theme: 'light',
     size: FILES_SIZE,
+    multiWindow: true,
     load: () => import('./files/FilesApp.svelte'),
   },
   {
+    // On macOS it opens and says it does not support that OS yet, rather than waiting for ever.
     id: 'monitor',
+    platforms: EVERYWHERE,
     label: t.apps.monitor,
     icon: 'monitor',
     theme: 'light',
@@ -52,19 +85,22 @@ export const apps: AppDef[] = [
     label: t.apps.docker,
     icon: 'docker',
     theme: 'light',
-    size: { w: 900, h: 580 },
+    size: DOCKER_SIZE,
     load: () => import('./docker/DockerApp.svelte'),
   },
   {
     id: 'logs',
+    platforms: POSIX_FREEBSD,
     label: t.apps.logs,
     icon: 'logs',
     theme: 'dark',
     size: LOGS_SIZE,
+    multiWindow: true,
     load: () => import('./logs/LogsApp.svelte'),
   },
   {
     id: 'cron',
+    platforms: POSIX_FREEBSD,
     label: t.apps.cron,
     icon: 'clock',
     theme: 'light',
@@ -81,6 +117,7 @@ export const apps: AppDef[] = [
   },
   {
     id: 'keys',
+    platforms: POSIX_FREEBSD,
     label: t.apps.keys,
     icon: 'key',
     theme: 'light',
@@ -97,6 +134,7 @@ export const apps: AppDef[] = [
   },
   {
     id: 'git',
+    platforms: POSIX_FREEBSD,
     label: t.apps.git,
     icon: 'gitBranch',
     theme: 'light',
@@ -106,13 +144,14 @@ export const apps: AppDef[] = [
   {
     id: 'ports',
     label: t.apps.ports,
-    icon: 'network',
+    icon: 'ethernetPort',
     theme: 'light',
     size: { w: 900, h: 580 },
     load: () => import('./ports/PortsApp.svelte'),
   },
   {
     id: 'browser',
+    platforms: EVERYWHERE,
     label: t.apps.browser,
     icon: 'globe2',
     theme: 'light',
@@ -138,6 +177,8 @@ export const apps: AppDef[] = [
   },
   {
     id: 'editor',
+    platforms: EVERYWHERE,
+    sftp: true,
     label: t.apps.editor,
     icon: 'editor',
     theme: 'light',
@@ -146,16 +187,34 @@ export const apps: AppDef[] = [
     layout: false,
   },
   {
+    // Pictures from Files; opened from there, not the Dock.
+    id: 'viewer',
+    platforms: EVERYWHERE,
+    sftp: true,
+    label: t.apps.viewer,
+    icon: 'camera',
+    theme: 'dark',
+    size: VIEWER_SIZE,
+    load: () => import('./viewer/ViewerApp.svelte'),
+    dock: false,
+    layout: false,
+  },
+  {
     id: 'settings',
+    platforms: EVERYWHERE,
+    sftp: true,
+    rdp: true,
     label: t.apps.settings,
     icon: 'settings',
     theme: 'light',
-    size: { w: 580, h: 600 },
+    size: { w: 760, h: 580 },
     load: () => import('./settings/SettingsApp.svelte'),
     layout: false,
   },
   {
     id: 'transfers',
+    platforms: EVERYWHERE,
+    sftp: true,
     label: t.apps.transfers,
     icon: 'download',
     theme: 'light',
@@ -165,7 +224,38 @@ export const apps: AppDef[] = [
     layout: false,
   },
   {
+    id: 'servers',
+    platforms: EVERYWHERE,
+    sftp: true,
+    rdp: true,
+    label: t.apps.servers,
+    icon: 'server',
+    theme: 'light',
+    size: SERVERS_SIZE,
+    load: () => import('./servers/ServersApp.svelte'),
+    layout: false,
+  },
+  {
+    id: 'snippets',
+    platforms: EVERYWHERE,
+    label: t.apps.snippets,
+    icon: 'terminal',
+    theme: 'light',
+    size: SNIPPETS_SIZE,
+    load: () => import('./snippets/SnippetsApp.svelte'),
+  },
+  {
+    id: 'widgets',
+    platforms: EVERYWHERE,
+    label: t.apps.widgets,
+    icon: 'widgets',
+    theme: 'light',
+    size: WIDGETS_SIZE,
+    load: () => import('./widgets/WidgetsApp.svelte'),
+  },
+  {
     id: 'audit',
+    platforms: EVERYWHERE,
     label: t.apps.audit,
     icon: 'list',
     theme: 'light',
@@ -176,11 +266,44 @@ export const apps: AppDef[] = [
   },
   {
     id: 'database',
+    platforms: POSIX_FREEBSD,
     label: t.apps.database,
     icon: 'disk',
     theme: 'light',
-    size: { w: 640, h: 560 },
+    size: DATABASE_SIZE,
     load: () => import('./database/DatabaseApp.svelte'),
+    dock: false,
+  },
+  {
+    id: 'ollama',
+    label: t.apps.ollama,
+    // The tile shows the Ollama mark, which loads later (lib/ui/brandIcons).
+    icon: 'cpu',
+    theme: 'light',
+    size: { w: 920, h: 600 },
+    load: () => import('./ollama/OllamaApp.svelte'),
+    dock: false,
+  },
+  // The user's Claude Code reading this server (ADR 0049); in Launchpad,
+  // not pinned to the Dock.
+  {
+    id: 'assistant',
+    label: t.apps.assistant,
+    icon: 'zap',
+    theme: 'light',
+    size: { w: 720, h: 640 },
+    load: () => import('./assistant/AssistantApp.svelte'),
+    dock: false,
+  },
+  // Davish Access (ADR 0051): time-limited, view-only logins by SSH
+  // certificate; in Launchpad, not pinned to the Dock.
+  {
+    id: 'access',
+    label: t.apps.access,
+    icon: 'userCheck',
+    theme: 'light',
+    size: { w: 900, h: 620 },
+    load: () => import('./access/AccessApp.svelte'),
     dock: false,
   },
   {
@@ -203,7 +326,7 @@ export function getApp(id: string): AppDef | undefined {
 }
 
 // Each app's code loads the first time one of its windows opens, so the
-// first screen carries only the shell (docs/PLAN.md M21).
+// first screen carries only the shell (.claude/docs/PLAN.md M21).
 const loaded = new Map<AppId, Promise<Component<AppProps>>>()
 
 /** The app's component, loading its chunk once. */
@@ -219,3 +342,40 @@ export function loadApp(app: AppDef): Promise<Component<AppProps>> {
 }
 
 export type { AppId }
+
+/**
+ * Whether the app works on a server running os. An OS that is not known
+ * (not connected yet, detection timed out) allows everything: better to try
+ * than to block an app that would have worked. Windows is the only OS that
+ * blocks apps for now.
+ *
+ * An SFTP-only server is different: its OS is never probed, because that
+ * probe is a command, and only apps that work without a shell are offered.
+ */
+export function isAvailable(
+  app: AppDef | undefined,
+  os: Platform | undefined,
+  protocol?: ServerProtocol,
+): boolean {
+  if (!app) return false
+  if (protocol === 'sftp') return app.sftp === true
+  if (protocol === 'rdp') return app.rdp === true
+  if (!os || os === 'unknown') return true
+  return (app.platforms ?? POSIX).includes(os)
+}
+
+/** The apps that work on a server running os, of the given connection type. */
+export const availableOn = <T extends AppDef>(
+  list: readonly T[],
+  os: Platform | undefined,
+  protocol?: ServerProtocol,
+): T[] => list.filter((a) => isAvailable(a, os, protocol))
+
+/** OS names for messages; they are the same in every language. */
+export const platformName: Record<Platform, string> = {
+  linux: 'Linux',
+  freebsd: 'FreeBSD',
+  windows: 'Windows',
+  darwin: 'macOS',
+  unknown: '',
+}

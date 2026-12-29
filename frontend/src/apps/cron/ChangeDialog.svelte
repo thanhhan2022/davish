@@ -18,7 +18,7 @@
 </script>
 
 <!-- Replacing the crontab shows the exact command and the lines it
-     changes before anything runs (docs/SECURITY.md). -->
+     changes before anything runs (.claude/docs/SECURITY.md). -->
 <Dialog open={pending !== null} title={t.cron.confirmTitle[op]} width={540} {onclose}>
   {#if pending}
     <div class="diff">
@@ -34,7 +34,8 @@
       {/if}
     </div>
     <p>{t.cron.confirmBody}</p>
-    <pre class="command">{pending.plan.command}</pre>
+    <pre class="command">{pending.plan.sudo || pending.plan.command}</pre>
+    {#if pending.change.source === 'root'}<p class="note">{t.cron.rootWarn}</p>{/if}
     {#if pending.plan.backup}<p class="note">{t.cron.backupNote(pending.plan.backup)}</p>{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
   {/if}
@@ -79,6 +80,7 @@
   .line code {
     white-space: pre-wrap;
     word-break: break-all;
+    -webkit-user-select: text;
     user-select: text;
   }
 
@@ -104,6 +106,7 @@
     font-size: var(--text-sm);
     white-space: pre-wrap;
     word-break: break-all;
+    -webkit-user-select: text;
     user-select: text;
   }
 

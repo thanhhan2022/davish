@@ -7,14 +7,16 @@ import ts from 'typescript-eslint'
 import svelteConfig from './svelte.config.js'
 
 export default ts.config(
-  { ignores: ['dist/', 'wailsjs/', 'node_modules/'] },
+  { ignores: ['dist/', 'dist-mobile/', 'wailsjs/', 'node_modules/'] },
   js.configs.recommended,
   ...ts.configs.recommended,
   ...svelte.configs.recommended,
   prettier,
   ...svelte.configs.prettier,
   {
-    languageOptions: { globals: { ...globals.browser, __APP_VERSION__: 'readonly' } },
+    languageOptions: {
+      globals: { ...globals.browser, __APP_VERSION__: 'readonly', __SELF_UPDATE__: 'readonly' },
+    },
     rules: {
       // Leading underscore marks parameters required by a signature but unused.
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],

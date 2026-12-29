@@ -17,6 +17,7 @@
   import { openFileInEditor, openLogs } from '../../lib/wm/intents.svelte'
   import { backend } from './backend'
   import { lineLevel } from '../../lib/logLevel'
+  import { sudoPrompt, withSudo } from '../../lib/stores/sudoPrompt.svelte'
   import ConfirmCommand from '../../lib/ui/ConfirmCommand.svelte'
   import NeedsRoot from '../../lib/ui/NeedsRoot.svelte'
   import { canDo, health, shortName } from './units'
@@ -117,7 +118,12 @@
     needsRoot = ''
     flash = null
     try {
-      await backend.remove(serverID, plan.unit, plan.command)
+      if (
+        !(await withSudo(serverID, plan.sudo, () =>
+          backend.remove(serverID, plan.unit, plan.command),
+        ))
+      )
+        return
       flash = { text: t.services.removed[plan.mode](shortName(plan.unit)), ok: true }
     } catch (e) {
       const ue = toUserError(e)
@@ -136,7 +142,8 @@
     flash = null
     const name = plan.unit
     try {
-      await backend.act(serverID, name, plan.action)
+      if (!(await withSudo(serverID, plan.sudo, () => backend.act(serverID, name, plan.action))))
+        return
       if (unit.name === name)
         flash = { text: t.services.done[plan.action](shortName(name)), ok: true }
     } catch (e) {
@@ -154,6 +161,7 @@
   useAppMenu(() =>
     actions.map((a) => ({
       label: `${t.services.actions[a]} ${shortName(unit.name)}…`,
+      command: `services.${a}`,
       disabled: busy !== null || !canDo(active, a),
       run: () => void ask(a),
     })),
@@ -261,10 +269,22 @@
     <p class="muted small">{t.services.logLoading}</p>
   {:else if journal.restricted}
     <NeedsRoot {serverID} command={journal.sudo} message={t.services.logRestricted} />
+    {#if journal.askSudo}
+      <button
+        type="button"
+        class="btn sudo"
+        onclick={async () => {
+          if (journal && (await sudoPrompt.ask(serverID, journal.sudo))) void loadJournal(unit.name)
+        }}
+      >
+        <Icon name="key" size={13} />
+        {t.sudo.journal}
+      </button>
+    {/if}
   {:else if journal.lines.length === 0}
     <p class="muted small">{t.services.logEmpty}</p>
   {:else}
-    <!-- Server output is shown as text only (docs/SECURITY.md). -->
+    <!-- Server output is shown as text only (.claude/docs/SECURITY.md). -->
     <pre class="log" bind:this={logBox}>{#each journal.lines as line, i (i)}<span
           class="line {lineLevel(line)}">{line}</span
         >{/each}</pre>
@@ -486,6 +506,7 @@
     white-space: pre-wrap;
     word-break: break-word;
     overflow-y: auto;
+    -webkit-user-select: text;
     user-select: text;
   }
 

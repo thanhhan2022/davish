@@ -2,9 +2,21 @@
 import type { Container, ContainerAction, Image } from '../../lib/api/docker'
 import { t, type AgoUnit } from '../../lib/i18n'
 
-export type Filter = 'all' | 'running' | 'restarting' | 'stopped'
+export type Filter = 'all' | 'problems' | 'running' | 'restarting' | 'stopped'
 
-export const FILTERS: readonly Filter[] = ['all', 'running', 'restarting', 'stopped']
+export const FILTERS: readonly Filter[] = ['all', 'problems', 'running', 'restarting', 'stopped']
+
+/**
+ * A container whose health check says unhealthy. Docker puts it in the status
+ * line ("Up 3 hours (unhealthy)") and nowhere else in `docker ps`.
+ *
+ * A problem matters because it hides: a running-but-unhealthy container sits
+ * inside its compose group, and a group is folded by default, so the one the
+ * widget names is the one the list does not show.
+ */
+export function unhealthy(c: Container): boolean {
+  return /\(unhealthy\)/.test(c.status)
+}
 
 /** The image side of the sidebar. */
 export type ImageFilter = 'images' | 'unused'
@@ -40,6 +52,8 @@ export function health(state: string): Health {
 
 export function matches(c: Container, filter: Filter): boolean {
   switch (filter) {
+    case 'problems':
+      return unhealthy(c) || c.state === 'restarting'
     case 'running':
       return c.state === 'running' || c.state === 'paused'
     case 'restarting':
@@ -51,7 +65,13 @@ export function matches(c: Container, filter: Filter): boolean {
 }
 
 export function counts(list: readonly Container[]): Record<Filter, number> {
-  const c: Record<Filter, number> = { all: 0, running: 0, restarting: 0, stopped: 0 }
+  const c: Record<Filter, number> = {
+    all: 0,
+    problems: 0,
+    running: 0,
+    restarting: 0,
+    stopped: 0,
+  }
   for (const x of list) for (const f of FILTERS) if (matches(x, f)) c[f]++
   return c
 }
@@ -159,4 +179,54 @@ export function groups(list: readonly Container[]): Group[] {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([project, containers]) => ({ key: `project:${project}`, project, containers }))
   return [...projects, ...lone]
+}
+
+/** One dot for a group: failed if any is, ok if all are, busy if some run. */
+export function groupHealth(g: Group): Health {
+  const hs = g.containers.map((c) => health(c.state))
+  if (hs.includes('failed')) return 'failed'
+  if (hs.every((h) => h === 'ok')) return 'ok'
+  if (hs.includes('ok') || hs.includes('busy')) return 'busy'
+  return 'off'
+}
+
+/** What a group's card shows in one glance. */
+export interface Stack {
+  name: string
+  health: Health
+  up: number
+  total: number
+  /** Distinct images, the first container's first. */
+  images: string[]
+  /** Ports published on the server, once each, lowest first. */
+  ports: PortChip[]
+  /** Some container keeps restarting. */
+  looping: boolean
+  /** Docker's age of the first running container, else of the first one. */
+  age: string
+}
+
+export function stack(g: Group): Stack {
+  const cs = g.containers
+  const images = [...new Set(cs.map((c) => c.image))]
+  const seen = new Set<number>()
+  const ports: PortChip[] = []
+  for (const c of cs)
+    for (const p of parsePorts(c.ports))
+      if (p.host !== undefined && !seen.has(p.host)) {
+        seen.add(p.host)
+        ports.push(p)
+      }
+  ports.sort((a, b) => (a.host ?? 0) - (b.host ?? 0))
+  const first = cs.find((c) => c.state === 'running') ?? cs[0]
+  return {
+    name: g.project ?? cs[0]?.name ?? '',
+    health: groupHealth(g),
+    up: cs.filter((c) => c.state === 'running').length,
+    total: cs.length,
+    images,
+    ports,
+    looping: cs.some((c) => c.state === 'restarting'),
+    age: first?.runningFor ?? '',
+  }
 }

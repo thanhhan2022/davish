@@ -1,11 +1,19 @@
 import { untrack } from 'svelte'
 
-import { onSysmonTick, type SysmonTick, type Unsubscribe } from '../api/events'
+import {
+  onSysmonStatus,
+  onSysmonTick,
+  type SysmonStatus,
+  type SysmonTick,
+  type Unsubscribe,
+} from '../api/events'
 import { monitorUnwatch, monitorWatch } from '../api/monitor'
 import { hasRuntime } from '../api/runtime'
-import { firstMockTick, nextMockTick } from './mockMetrics'
 
 export type Metrics = Omit<SysmonTick, 'serverID'>
+
+/** The computer Davish runs on, watched like a server (internal/sysmon.LocalID). */
+export const LOCAL_ID = 'local'
 
 /** A tick and when it arrived (ms since epoch). */
 export interface Sample extends Metrics {
@@ -32,12 +40,20 @@ class MetricsStore {
   // samples would cost more than they give.
   byServer = $state.raw<Record<string, Series>>({})
 
+  /** Why a watched server has no readings; a tick clears it. */
+  status = $state.raw<Record<string, SysmonStatus>>({})
+
   #refs = new Map<string, number>()
   #off: Unsubscribe | undefined
+  #offStatus: Unsubscribe | undefined
   #mocks = new Map<string, ReturnType<typeof setInterval>>()
 
   latest(serverID: string): Sample | undefined {
     return this.byServer[serverID]?.latest
+  }
+
+  statusOf(serverID: string): SysmonStatus | undefined {
+    return this.status[serverID]
   }
 
   history(serverID: string): Sample[] {
@@ -78,14 +94,28 @@ class MetricsStore {
     const keepFrom = old.findIndex((s) => s.at > at - HISTORY_MS)
     const history = keepFrom < 0 ? [sample] : [...old.slice(keepFrom), sample]
     this.byServer = { ...this.byServer, [serverID]: { latest: sample, history } }
+    if (serverID in this.status) this.#setStatus(serverID, undefined)
+  }
+
+  #setStatus(serverID: string, st: SysmonStatus | undefined) {
+    if (st) {
+      this.status = { ...this.status, [serverID]: st }
+      return
+    }
+    const rest = { ...this.status }
+    delete rest[serverID]
+    this.status = rest
   }
 
   #start(serverID: string) {
     if (!hasRuntime) {
-      this.#startMock(serverID)
+      void this.#startMock(serverID)
       return
     }
     this.#off ??= onSysmonTick(({ serverID: id, ...m }) => this.push(id, m))
+    this.#offStatus ??= onSysmonStatus((st) => {
+      if (this.#refs.has(st.serverID)) this.#setStatus(st.serverID, st)
+    })
     void monitorWatch(serverID)
   }
 
@@ -94,6 +124,7 @@ class MetricsStore {
     const rest = { ...this.byServer }
     delete rest[serverID]
     this.byServer = rest
+    this.#setStatus(serverID, undefined)
     if (!hasRuntime) {
       clearInterval(this.#mocks.get(serverID))
       this.#mocks.delete(serverID)
@@ -103,12 +134,17 @@ class MetricsStore {
     if (this.#refs.size === 0) {
       this.#off?.()
       this.#off = undefined
+      this.#offStatus?.()
+      this.#offStatus = undefined
     }
   }
 
   // A plain browser (vite dev, previews) has no Go side. Backfill a few
   // minutes so the charts have a shape straight away.
-  #startMock(serverID: string) {
+  async #startMock(serverID: string) {
+    // Imported here so the app's first screen does not carry demo data.
+    const { firstMockTick, nextMockTick } = await import('./mockMetrics')
+    if (!this.#refs.has(serverID) || this.#mocks.has(serverID)) return
     let m = firstMockTick()
     const now = Date.now()
     for (let at = now - 5 * 60_000; at <= now; at += 2000) {

@@ -84,7 +84,18 @@ desktop.ini
 # ---------- Claude Code: keep shared config, ignore personal ----------
 .claude/settings.local.json
 CLAUDE.local.md
+.claude/
 
-# ---------- Kept private: project plans and agent instructions ----------
-/docs/
-/CLAUDE.md
+# ---------- Kept private: project plans (CLAUDE.md is public; personal notes go in CLAUDE.local.md) ----------
+/.claude/docs/
+
+# Daily review state and reports (.claude/AGENT_REVIEW.md)
+/.review/
+
+# site/ moved to daeviz/davish-web; what an old checkout built there stays ignored
+site/dist/
+site/src/generated/
+site/.astro/
+site/.blog
+
+promo

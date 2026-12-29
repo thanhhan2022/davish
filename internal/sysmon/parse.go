@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -53,7 +54,8 @@ type Mount struct {
 	Pct    float64 `json:"pct"` // rounded up like df's Capacity
 }
 
-// GPU is one NVIDIA GPU from nvidia-smi. Readings the driver does not
+// GPU is one GPU, from nvidia-smi, from sysfs (AMD, Intel) or from Windows
+// performance counters. Readings the driver does not
 // report are -1.
 type GPU struct {
 	Index    int     `json:"index"`
@@ -137,7 +139,8 @@ func (r *Reader) sections() (map[string][]string, error) {
 	sections := map[string][]string{}
 	current := ""
 	for r.sc.Scan() {
-		line := r.sc.Text()
+		// Windows scripts end lines with CRLF; "@@end\r" must still end.
+		line := strings.TrimSuffix(r.sc.Text(), "\r")
 		if name, ok := strings.CutPrefix(line, "@@"); ok {
 			if name == "end" {
 				return sections, nil
@@ -157,6 +160,29 @@ func (r *Reader) sections() (map[string][]string, error) {
 }
 
 func parseSections(s map[string][]string) (Snapshot, error) {
+	snap, err := ParseProc(s)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if snap.Mounts, err = parseDf(s["df"]); err != nil {
+		return Snapshot{}, err
+	}
+	// GPUs are extras: a driver without a reading must not cost the whole
+	// snapshot.
+	snap.GPUs = parseGPUs(s["gpu"])
+	snap.GPUs = append(snap.GPUs, parseDRMGPUs(s["gpudrm"], s["gpuname"], nextGPUIndex(snap.GPUs))...)
+	if failed, ok := s["failed"]; ok {
+		snap.Health = parseHealth(failed, s["containers"])
+	}
+	return snap, nil
+}
+
+// ParseProc reads the Linux counters every snapshot has, from the files of
+// the same names: stat, meminfo, loadavg, uptime and netdev (/proc/net/dev),
+// plus diskstats with block (the names in /sys/block) when there are any.
+// Mounts, GPUs and Health are left empty. internal/localmon reads the
+// computer Davish runs on with it.
+func ParseProc(s map[string][]string) (Snapshot, error) {
 	var snap Snapshot
 	var err error
 	if snap.CPU, snap.Cores, err = parseStat(s["stat"]); err != nil {
@@ -174,16 +200,9 @@ func parseSections(s map[string][]string) (Snapshot, error) {
 	if snap.Ifaces, err = parseNetDev(s["netdev"]); err != nil {
 		return Snapshot{}, err
 	}
-	if snap.Mounts, err = parseDf(s["df"]); err != nil {
-		return Snapshot{}, err
-	}
-	// Disk I/O and GPUs are extras: a container without /sys/block or a
-	// driver without a reading must not cost the whole snapshot.
+	// Disk I/O is an extra: a container without /sys/block must not cost
+	// the whole snapshot.
 	snap.Disks = parseDiskstats(s["diskstats"], s["block"])
-	snap.GPUs = parseGPUs(s["gpu"])
-	if failed, ok := s["failed"]; ok {
-		snap.Health = parseHealth(failed, s["containers"])
-	}
 	return snap, nil
 }
 
@@ -360,6 +379,9 @@ func hasAnyPrefix(s string, prefixes []string) bool {
 	return false
 }
 
+// driveRoot is the path of a Windows drive in the collector's df output.
+var driveRoot = regexp.MustCompile(`^[A-Za-z]:\\$`)
+
 // parseDf reads `df -kP`. -P keeps long device names from wrapping, but a
 // device name may still hold spaces, so fields are taken from the right.
 // Kept are / and the filesystems on real block devices, once each.
@@ -375,7 +397,8 @@ func parseDf(lines []string) ([]Mount, error) {
 		if err != nil {
 			return nil, err
 		}
-		if m.Path == "/" {
+		// A Windows server lists its system drive first, as C:\.
+		if m.Path == "/" || (root == nil && driveRoot.MatchString(m.Path)) {
 			root = &m
 			continue
 		}
@@ -492,6 +515,16 @@ func parseGPUs(lines []string) []GPU {
 		out = append(out, g)
 	}
 	return out
+}
+
+// nextGPUIndex is where AMD and Intel cards start counting: after the
+// highest index nvidia-smi gave.
+func nextGPUIndex(gpus []GPU) int {
+	next := 0
+	for _, g := range gpus {
+		next = max(next, g.Index+1)
+	}
+	return next
 }
 
 // gpuValue is -1 for "[N/A]", "[Not Supported]" and the like.

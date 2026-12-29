@@ -10,6 +10,7 @@
   } from '../../lib/api/docker'
   import { copyText } from '../../lib/api/clipboard'
   import { toUserError } from '../../lib/api/errors'
+  import { withSudo } from '../../lib/stores/sudoPrompt.svelte'
   import { formatBytes, formatPct } from '../../lib/format'
   import { t } from '../../lib/i18n'
   import ActionMenu from '../../lib/ui/ActionMenu.svelte'
@@ -22,7 +23,11 @@
     openTerminalAt,
   } from '../../lib/wm/intents.svelte'
   import { backend } from './backend'
-  import { ago, canDo, type Group, groups, health, parsePorts } from './containers'
+  import { ago, canDo, type Group, groupHealth, groups, health, parsePorts } from './containers'
+  import StackCard from './StackCard.svelte'
+  import StackLogo from './StackLogo.svelte'
+  import { imageTech } from './tech'
+  import { techIcons } from '../../lib/ui/techIcons'
 
   interface Props {
     serverID: string
@@ -33,9 +38,25 @@
     /** Shows an image's layers. */
     onimage: (ref: string) => void
     onchanged: () => void
+    /** Cards, one per compose project or lone container, or the table. */
+    view?: 'cards' | 'rows'
+    /** Shows every group open: a short list of problems must not fold away. */
+    unfolded?: boolean
+    /** Why a container is unhealthy, by name: the check's last words. */
+    why?: Record<string, string>
   }
 
-  let { serverID, containers, stats, onopen, onimage, onchanged }: Props = $props()
+  let {
+    serverID,
+    containers,
+    stats,
+    onopen,
+    onimage,
+    onchanged,
+    view = 'rows',
+    unfolded: allOpen = false,
+    why = {},
+  }: Props = $props()
 
   const d = t.docker
   const tb = t.docker.table
@@ -54,14 +75,6 @@
   const running = (c: Container) =>
     c.state === 'running' || c.state === 'restarting' || c.state === 'paused'
 
-  function groupHealth(g: Group) {
-    const hs = g.containers.map((c) => health(c.state))
-    if (hs.includes('failed')) return 'failed'
-    if (hs.every((h) => h === 'ok')) return 'ok'
-    if (hs.includes('ok') || hs.includes('busy')) return 'busy'
-    return 'off'
-  }
-
   function sum(g: Group, f: (s: ContainerStats) => number): number | undefined {
     const ss = g.containers.map((c) => stats[c.id]).filter((s) => s !== undefined)
     return ss.length ? ss.reduce((a, s) => a + f(s), 0) : undefined
@@ -71,7 +84,7 @@
     error = ''
     sudo = ''
     try {
-      const plan = await backend.plan(c.name, action)
+      const plan = await backend.plan(serverID, c.name, action)
       if (plan.confirm) confirming = plan
       else await run(plan)
     } catch (e) {
@@ -83,7 +96,10 @@
     confirming = null
     busy = plan.name
     try {
-      await backend.act(serverID, plan.name, plan.action)
+      if (
+        !(await withSudo(serverID, plan.sudo, () => backend.act(serverID, plan.name, plan.action)))
+      )
+        return
       onchanged()
     } catch (e) {
       const ue = toUserError(e)
@@ -131,6 +147,7 @@
     const c = g.containers[0]
     try {
       const cmd = await backend.composeCommand(
+        serverID,
         g.project ?? '',
         c?.projectDir ?? '',
         c?.projectFile ?? '',
@@ -143,19 +160,20 @@
   }
 
   // Compose commands are typed into a terminal: the user reads them and
-  // presses Enter (docs/SECURITY.md).
+  // presses Enter (.claude/docs/SECURITY.md).
   function projectMenu(g: Group) {
     const c = g.containers[0]
     const known = !!c?.projectDir
+    const file = {
+      label: d.compose.file,
+      disabled: !c?.projectFile,
+      run: () => c?.projectFile && openFileInEditor(serverID, c.projectFile),
+    }
     return [
       { label: d.compose.up, disabled: !known, run: () => void compose(g, 'up') },
       { label: d.compose.pull, disabled: !known, run: () => void compose(g, 'pull') },
       { label: d.compose.restart, run: () => void compose(g, 'restart') },
-      {
-        label: d.compose.file,
-        disabled: !c?.projectFile,
-        run: () => c?.projectFile && openFileInEditor(serverID, c.projectFile),
-      },
+      file,
       null,
       { label: d.compose.down, danger: true, run: () => void compose(g, 'down') },
     ]
@@ -164,79 +182,105 @@
   const kind = $derived(confirming?.action ?? 'stop')
 </script>
 
+{#snippet logo(tech: ReturnType<typeof imageTech>, letter: string)}
+  {#if tech}
+    {@const l = techIcons[tech]}
+    <span class="dk-logo" style:color={l.color ?? 'var(--fg)'} title={tech}>
+      <Icon def={l} size={16} />
+    </span>
+  {:else}
+    <span class="dk-logo dk-letter" aria-hidden="true">{letter.slice(0, 1).toUpperCase()}</span>
+  {/if}
+{/snippet}
+
 {#snippet row(c: Container, child: boolean)}
   {@const s = stats[c.id]}
   {@const ports = parsePorts(c.ports)}
+  {@const label = child && c.service ? c.service : c.name}
   <tr class:dk-child={child} onclick={() => onopen(c.name)}>
     <td class="dk-name">
-      <span class="dk-dot {health(c.state)}" title={d.states[c.state] ?? c.state}></span>
-      <span>{child && c.service ? c.service : c.name}</span>
-      {#if child && c.service}<span class="dk-sub">{c.name}</span>{/if}
+      <div class="dk-who">
+        {@render logo(imageTech(c.image), label)}
+        <div class="dk-lines">
+          <span class="dk-title" title={c.name}>{label}</span>
+          <button
+            class="dk-link dk-sub"
+            title={c.image}
+            onclick={(e) => {
+              e.stopPropagation()
+              onimage(
+                c.image.includes(':') || c.image.startsWith('sha256')
+                  ? c.image
+                  : `${c.image}:latest`,
+              )
+            }}>{c.image}</button
+          >
+        </div>
+      </div>
     </td>
-    <td class="mono">{c.id.slice(0, 12)}</td>
-    <td>
-      <button
-        class="dk-link"
-        title={c.image}
-        onclick={(e) => {
-          e.stopPropagation()
-          onimage(
-            c.image.includes(':') || c.image.startsWith('sha256') ? c.image : `${c.image}:latest`,
-          )
-        }}>{c.image}</button
-      >
+    <td class="dk-status" title={c.status}>
+      <span class="dk-dot {health(c.state)}"></span>
+      {d.states[c.state] ?? c.state}
+      {#if why[c.name]}
+        <span class="dk-why" title={why[c.name]}>{why[c.name]}</span>
+      {/if}
     </td>
-    <td>
+    <td class="c-ports">
       {#each ports as p (`${p.host}:${p.container}`)}
         {#if p.host}
           <button
-            class="dk-chip"
+            class="dk-port"
             title={tb.openPort(p.host)}
             onclick={(e) => {
               e.stopPropagation()
               openInBrowser(serverID, p.host ?? 0)
-            }}>{p.host}:{p.container}</button
+            }}>{p.host}→{p.container}</button
           >
         {:else}
-          <span class="dk-chip">{p.container}</span>
+          <span class="dk-port off">{p.container}</span>
         {/if}
       {:else}
-        <span class="muted">–</span>
+        <span class="muted">—</span>
       {/each}
     </td>
-    <td class="num">{s ? formatPct(s.cpu) : '–'}</td>
-    <td class="num">{s ? formatBytes(s.memUsed) : '–'}</td>
-    <td class="muted" title={c.status}>
-      {d.states[c.state] ?? c.state}{#if c.runningFor}<span class="dk-sub"
-          >{` · ${ago(c.runningFor)}`}</span
-        >{/if}
-    </td>
+    <td class="num c-cpu">{s ? formatPct(s.cpu) : '—'}</td>
+    <td class="num c-ram">{s ? formatBytes(s.memUsed) : '—'}</td>
+    <td class="muted c-created">{c.runningFor ? ago(c.runningFor) : '—'}</td>
     <td>
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       <div class="dk-actions" onclick={(e) => e.stopPropagation()}>
+        <button
+          class="icon-btn"
+          aria-label={d.actions.restart}
+          title={d.actions.restart}
+          disabled={busy === c.name || !canDo(c.state, 'restart')}
+          onclick={() => void act(c, 'restart')}><Icon name="refresh" size={13} /></button
+        >
         {#if running(c)}
           <button
-            class="icon-btn"
+            class="icon-btn danger"
             aria-label={d.actions.stop}
+            title={d.actions.stop}
             disabled={busy === c.name}
-            onclick={() => void act(c, 'stop')}><Icon name="stop" size={14} /></button
+            onclick={() => void act(c, 'stop')}><Icon name="stop" size={13} /></button
           >
         {:else}
           <button
             class="icon-btn go"
             aria-label={d.actions.start}
+            title={d.actions.start}
             disabled={busy === c.name || !canDo(c.state, 'start')}
-            onclick={() => void act(c, 'start')}><Icon name="play" size={15} /></button
+            onclick={() => void act(c, 'start')}><Icon name="play" size={14} /></button
           >
         {/if}
-        <ActionMenu label={tb.more(c.name)} actions={menu(c)} />
         <button
           class="icon-btn danger"
           aria-label={d.actions.rm}
           disabled={running(c) || busy === c.name}
           title={running(c) ? tb.stopFirst : d.actions.rm}
-          onclick={() => void act(c, 'rm')}><Icon name="trash" size={14} /></button
+          onclick={() => void act(c, 'rm')}><Icon name="trash" size={13} /></button
         >
+        <ActionMenu label={tb.more(c.name)} actions={menu(c)} />
       </div>
     </td>
   </tr>
@@ -259,24 +303,45 @@
 <div class="dk-scroll">
   {#if shown.length === 0}
     <p class="dk-empty">{d.noMatch}</p>
+  {:else if view === 'cards'}
+    <div class="dk-cards">
+      {#each shown as g (g.key)}
+        {@const lone = g.project ? undefined : g.containers[0]}
+        <StackCard
+          {serverID}
+          group={g}
+          {stats}
+          {busy}
+          open={!!g.project && (allOpen || unfolded.has(g.project))}
+          actions={lone ? menu(lone) : projectMenu(g)}
+          {menu}
+          ontoggle={() => {
+            const p = g.project ?? ''
+            if (unfolded.has(p)) unfolded.delete(p)
+            else unfolded.add(p)
+          }}
+          {onopen}
+          onact={(c, a) => void act(c, a)}
+        />
+      {/each}
+    </div>
   {:else}
-    <table class="dk-table">
+    <table class="dk-table dk-containers">
       <thead>
         <tr>
           <th>{tb.name}</th>
-          <th>{tb.id}</th>
-          <th>{tb.image}</th>
-          <th>{tb.ports}</th>
-          <th class="num">CPU</th>
-          <th class="num">RAM</th>
           <th>{tb.status}</th>
+          <th class="c-ports">{tb.ports}</th>
+          <th class="num c-cpu">CPU</th>
+          <th class="num c-ram">RAM</th>
+          <th class="c-created">{tb.created}</th>
           <th class="num">{tb.actions}</th>
         </tr>
       </thead>
       <tbody>
         {#each shown as g (g.key)}
           {#if g.project}
-            {@const open = unfolded.has(g.project)}
+            {@const open = allOpen || unfolded.has(g.project)}
             {@const cpu = sum(g, (s) => s.cpu)}
             {@const mem = sum(g, (s) => s.memUsed)}
             {@const up = g.containers.filter((c) => c.state === 'running').length}
@@ -286,24 +351,32 @@
                 open ? unfolded.delete(g.project ?? '') : unfolded.add(g.project ?? '')}
             >
               <td class="dk-name">
-                <button
-                  class="dk-chevron"
-                  class:open
-                  aria-label={open ? tb.fold : tb.unfold}
-                  aria-expanded={open}><Icon name="chevronRight" size={13} /></button
-                >
-                <span class="dk-dot {groupHealth(g)}"></span>
-                <span>{g.project}</span>
-                <span class="dk-sub">{tb.compose(up, g.containers.length)}</span>
+                <div class="dk-who">
+                  <button
+                    class="dk-chevron"
+                    class:open
+                    aria-label={open ? tb.fold : tb.unfold}
+                    aria-expanded={open}><Icon name="chevronRight" size={13} /></button
+                  >
+                  <StackLogo {serverID} group={g} size={28} letter={g.project} />
+                  <div class="dk-lines">
+                    <span class="dk-title">{g.project}</span>
+                    <span class="dk-sub"
+                      ><span class="dk-dot {groupHealth(g)}"></span>
+                      {tb.compose(up, g.containers.length)}</span
+                    >
+                  </div>
+                </div>
               </td>
               <td></td>
-              <td></td>
-              <td></td>
-              <td class="num">{cpu !== undefined ? formatPct(cpu) : ''}</td>
-              <td class="num">{mem !== undefined ? formatBytes(mem) : ''}</td>
-              <td></td>
+              <td class="c-ports"></td>
+              <td class="num c-cpu">{cpu !== undefined ? formatPct(cpu) : ''}</td>
+              <td class="num c-ram">{mem !== undefined ? formatBytes(mem) : ''}</td>
+              <td class="c-created"></td>
               <td class="num" onclick={(e) => e.stopPropagation()}>
-                <ActionMenu label={d.compose.more(g.project)} actions={projectMenu(g)} />
+                <div class="dk-actions">
+                  <ActionMenu label={d.compose.more(g.project)} actions={projectMenu(g)} />
+                </div>
               </td>
             </tr>
             {#if open}

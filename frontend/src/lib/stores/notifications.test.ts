@@ -1,10 +1,12 @@
 import { describe as suite, expect, it, vi } from 'vitest'
 
-import type { NotifyNew } from '../api/events'
+import type { NotifyClear, NotifyNew } from '../api/events'
 
 const api = vi.hoisted(() => ({
   off: vi.fn(),
+  offClear: vi.fn(),
   emit: undefined as ((p: NotifyNew) => void) | undefined,
+  emitClear: undefined as ((p: NotifyClear) => void) | undefined,
 }))
 
 vi.mock('../api/runtime', () => ({ hasRuntime: true }))
@@ -13,6 +15,12 @@ vi.mock('../api/events', () => ({
     api.emit = h
     return api.off
   },
+  onNotifyClear: (h: (p: NotifyClear) => void) => {
+    api.emitClear = h
+    return api.offClear
+  },
+  onAccessInbox: () => () => {},
+  onAccessLogin: () => () => {},
 }))
 
 const { BANNER_MS, describe, MAX_BANNERS, notifications } = await import('./notifications.svelte')
@@ -27,6 +35,14 @@ const mem: NotifyNew = {
 }
 
 suite('describe', () => {
+  it('points a Let’s Encrypt certificate near expiry at the renewal state', () => {
+    const cert = { ...mem, id: 's1:cert', kind: 'cert-expiring' as const, value: 10 }
+    const le = describe({ ...cert, target: '/etc/letsencrypt/live/a.com/fullchain.pem' }, 'web-1')
+    expect(le.body).toContain('Tự gia hạn HTTPS')
+    const own = describe({ ...cert, target: '/etc/ssl/certs/a.pem' }, 'web-1')
+    expect(own.body).not.toContain('Tự gia hạn HTTPS')
+  })
+
   it('writes memory alerts', () => {
     const n = describe(mem, 'web-1')
     expect(n.title).toBe('RAM trên web-1 sắp đầy')
@@ -95,6 +111,32 @@ suite('notifications', () => {
 
     stop()
     expect(api.off).toHaveBeenCalledOnce()
+    expect(api.offClear).toHaveBeenCalledOnce()
+  })
+
+  it('dismisses a notification on notify:clear and ignores an unknown id', () => {
+    notifications.list = []
+    notifications.bannerIds = []
+    const stop = notifications.init((id) => (id === 's1' ? 'web-1' : id))
+    api.emit?.({
+      id: 's1:security-updates',
+      level: 'warn',
+      serverID: 's1',
+      kind: 'security-updates',
+      value: 3,
+      threshold: 0,
+    })
+    api.emit?.({ ...mem, id: 's1:disk:/', kind: 'disk-high', mount: '/', value: 86 })
+    expect(notifications.list.map((n) => n.id)).toEqual(['s1:disk:/', 's1:security-updates'])
+
+    api.emitClear?.({ id: 's1:security-updates' })
+    expect(notifications.list.map((n) => n.id)).toEqual(['s1:disk:/'])
+    expect(notifications.unread).toBe(1)
+
+    api.emitClear?.({ id: 'missing' })
+    expect(notifications.list.map((n) => n.id)).toEqual(['s1:disk:/'])
+
+    stop()
   })
 })
 
@@ -134,6 +176,21 @@ suite('banners', () => {
     notifications.add(note('c'))
     notifications.dismiss('c')
     expect(notifications.bannerIds).toEqual([])
+    vi.useRealTimers()
+  })
+
+  it('clears every notification, banner and banner timer at once', () => {
+    vi.useFakeTimers()
+    notifications.list = []
+    notifications.bannerIds = []
+    notifications.add(note('x', 'error'))
+    notifications.add(note('y'))
+    notifications.add(note('z', 'warn'))
+    expect(vi.getTimerCount()).toBe(3)
+    notifications.clear()
+    expect(notifications.list).toEqual([])
+    expect(notifications.bannerIds).toEqual([])
+    expect(vi.getTimerCount()).toBe(0)
     vi.useRealTimers()
   })
 

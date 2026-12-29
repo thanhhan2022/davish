@@ -1,9 +1,11 @@
 <script lang="ts">
   import { toUserError } from '../../lib/api/errors'
+  import { withSudo } from '../../lib/stores/sudoPrompt.svelte'
   import type { CreateResult, EditPlan, NginxSite, SiteEdit } from '../../lib/api/nginx'
   import { t } from '../../lib/i18n'
   import Dialog from '../../lib/ui/Dialog.svelte'
   import NeedsRoot from '../../lib/ui/NeedsRoot.svelte'
+  import SuggestInput from '../../lib/ui/SuggestInput.svelte'
   import { backend } from './backend'
   import { upstreamChoices, type Choice } from './upstreams'
 
@@ -73,8 +75,16 @@
     busy = true
     error = ''
     try {
-      result = await backend.edit(serverID, edit, plan)
-      if (result.created) {
+      const p = plan
+      if (
+        !(await withSudo(
+          serverID,
+          p.sudo,
+          async () => (result = await backend.edit(serverID, edit, p)),
+        ))
+      )
+        return
+      if (result?.created) {
         ondone(site.name)
         onclose()
       } else step = 'result'
@@ -109,17 +119,13 @@
     {#if current}
       <label class="field">
         <span>{t.nginx.edit.upstream}</span>
-        <input
+        <SuggestInput
           class="input"
-          type="text"
-          list="edit-upstreams"
           bind:value={upstream}
+          options={suggestions}
           placeholder={current}
           spellcheck="false"
         />
-        <datalist id="edit-upstreams">
-          {#each suggestions as c (c.value)}<option value={c.value}>{c.label}</option>{/each}
-        </datalist>
       </label>
     {/if}
     <div class="row">
@@ -157,7 +163,7 @@
       />
     {:else if result.test && !result.test.ok}
       <p class="error">{t.nginx.edit.testFailed}</p>
-      <!-- Server output is shown as text only (docs/SECURITY.md). -->
+      <!-- Server output is shown as text only (.claude/docs/SECURITY.md). -->
       <pre class="command">{result.test.output}</pre>
     {/if}
   {/if}
@@ -217,6 +223,7 @@
     font-size: var(--text-sm);
     white-space: pre-wrap;
     word-break: break-all;
+    -webkit-user-select: text;
     user-select: text;
     overflow: auto;
   }

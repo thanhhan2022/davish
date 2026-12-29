@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-68 -64 136 136" width="136" height="136">
+  <g id="head" stroke="#10101C" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path id="face-base" fill="#A1BBD1" d="M-25 -21 C-31 -15 -34 -7 -34 2 C-34 20 -20 32 0 32 C20 32 34 20 34 2 C34 -7 31 -15 25 -21 V-26 H-25Z"/>
+    <path id="crest" fill="#A1BBD1" d="M-25 -21 C-29 -23 -32 -27 -32 -32 Q-32 -34 -30 -33 Q-23 -28 -15 -29 Q0 -35 15 -29 Q23 -28 30 -33 Q32 -34 32 -32 C32 -27 29 -23 25 -21"/>
+    <g id="eyes">
+      <circle cx="-14.5" cy="-2" r="14.25" fill="#FFD166"/>
+      <circle cx="14.5" cy="-2" r="14.25" fill="#FFD166"/>
+      <path fill="none" stroke="#172136" stroke-width="3.8" d="M-21 -0.5 C-19 -8 -10 -8 -8 -0.5 M8 -0.5 C10 -8 19 -8 21 -0.5"/>
+    </g>
+    <path fill="#E65C33" stroke-width="2" d="M-4.5 9 Q-4 17 0 17 Q4 17 4.5 9Z"/>
+    <path id="beak" fill="#FFD428" stroke-width="2" d="M-5 8 C-5 1.5 5 1.5 5 8 Q5 10 1 12 Q0 12.5 -1 12 Q-5 10 -5 8Z"/>
+    <path id="feathers" fill="none" stroke="#425777" stroke-width="2.1" d="M-13 18 C-13 22 -7 22 -7 18 M-3 21 C-3 25.5 3 25.5 3 21 M7 18 C7 22 13 22 13 18"/>
+  </g>
+</svg>

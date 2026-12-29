@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -66,17 +68,17 @@ func (r *Runner) RunInput(ctx context.Context, serverID, app, line string, stdin
 		return Result{}, err
 	}
 	start := time.Now()
-	// Lines are written for sh. sshd hands them to the user's login shell,
-	// which may be zsh (no word splitting of $vars) or fish (other syntax
-	// altogether), so they run under sh whatever that shell is. The log
-	// keeps the line as written.
-	res, err := run(ctx, client, shellx.Cmd("sh", "-c", line).String(), stdin)
+	// The log keeps the line as written, without what RemoteLine adds.
+	res, err := run(ctx, client, RemoteLine(line), stdin)
 	exit := res.Exit
 	if err != nil {
 		exit = -1
 	}
+	if isBackground(ctx) {
+		return res, err
+	}
 	if r.slog != nil {
-		attrs := []any{"server", serverID, "app", app, "exit", exit, "ms", time.Since(start).Milliseconds(), "cmd", clip(line)}
+		attrs := []any{"server", serverID, "app", app, "exit", exit, "ms", time.Since(start).Milliseconds(), "cmd", clip(redactURL(line))}
 		if err != nil {
 			attrs = append(attrs, "err", err.Error())
 			r.slog.Warn("command failed", attrs...)
@@ -91,8 +93,52 @@ func (r *Runner) RunInput(ctx context.Context, serverID, app, line string, stdin
 		Command:  line,
 		Exit:     exit,
 		DurMs:    time.Since(start).Milliseconds(),
+		Mutating: IsChanging(ctx),
+		Input:    len(stdin) > 0 && !passwordStdin(ctx),
 	})
 	return res, err
+}
+
+// RemoteLine is the command line sent to sshd for line, a line written for
+// sh. sshd hands it to the user's login shell, which may be zsh (no word
+// splitting of $vars) or fish (other syntax altogether), so it runs under
+// sh whatever that shell is, with the folders sshd leaves out of PATH.
+func RemoteLine(line string) string {
+	return shellx.Cmd("sh", "-c", pathSetup("/share")+line).String()
+}
+
+// pathDirs hold programs that a command's PATH often lacks: sshd gives it
+// a compiled-in PATH, often /usr/bin:/bin, not the one a login shell builds
+// from /etc/profile, so Docker in /usr/local/bin (Synology), the sbin
+// tools and Entware's /opt/bin were "not installed" (#344, #263). They go
+// after the server's own folders, which keep their precedence.
+const pathDirs = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin:/opt/bin:/opt/sbin"
+
+// qnapVolumes match the volume roots in a QNAP's /share. App Center apps
+// live in a volume's .qpkg, Container Station's docker in its bin (#344).
+// Shares are links in /share too and are left out: anyone who can write to
+// a share could put a "docker" there.
+var qnapVolumes = []string{"CACHEDEV*_DATA", "MD*_DATA", "ZFS*_DATA"}
+
+// pathSetup is the sh that extends PATH, with share standing for /share.
+// An unset or empty PATH gains no empty entry, which sh would read as the
+// current folder.
+func pathSetup(share string) string {
+	var globs []string
+	for _, v := range qnapVolumes {
+		globs = append(globs, shellx.Quote(share)+"/"+v+"/.qpkg/container-station/bin")
+	}
+	return `PATH="${PATH:+$PATH:}` + pathDirs + `"; ` +
+		`for d in ` + strings.Join(globs, " ") + `; do [ -d "$d" ] && PATH="$PATH:$d"; done; export PATH; `
+}
+
+// userinfo matches the user:token part of a URL in a command line.
+var userinfo = regexp.MustCompile(`(://)[^/@\s'"]+@`)
+
+// redactURL hides the user:token part of any URL in s, so a clone URL
+// with a token does not reach the log.
+func redactURL(s string) string {
+	return userinfo.ReplaceAllString(s, "${1}***@")
 }
 
 func clip(s string) string {
@@ -132,7 +178,7 @@ func run(ctx context.Context, client *ssh.Client, line string, stdin []byte) (Re
 		// Opening a session is a round trip too, and can hang the same way.
 		s, err := client.NewSession()
 		if err != nil {
-			done <- outcome{err: apperr.Wrap(apperr.ConnNotConnected, "cannot open a session", err)}
+			done <- outcome{err: apperr.Session(err)}
 			return
 		}
 		mu.Lock()

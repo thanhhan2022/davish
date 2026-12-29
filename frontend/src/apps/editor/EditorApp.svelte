@@ -6,13 +6,24 @@
     type Access,
     type FileContent,
     filesAccess,
+    filesPlanReadAsRoot,
+    filesPlanSaveAsRoot,
     filesRead,
+    filesReadAsRoot,
     filesSave,
+    filesSaveAsRoot,
+    type RootReadPlan,
+    type RootSavePlan,
+    type SaveOpts,
+    type SaveResult,
   } from '../../lib/api/files'
   import { hasRuntime } from '../../lib/api/runtime'
   import { t } from '../../lib/i18n'
+  import { useCommands } from '../../lib/keys/handlers.svelte'
   import { servers } from '../../lib/stores/servers.svelte'
+  import ConfirmCommand from '../../lib/ui/ConfirmCommand.svelte'
   import Dialog from '../../lib/ui/Dialog.svelte'
+  import { withSudo } from '../../lib/stores/sudoPrompt.svelte'
   import Empty from '../../lib/ui/Empty.svelte'
   import Icon from '../../lib/ui/Icon.svelte'
   import { type EditorRequest, editorRequests, openTerminalAt } from '../../lib/wm/intents.svelte'
@@ -24,6 +35,7 @@
   import { decodeText } from './decode'
   import { detectLanguage, LANGUAGE_LABELS, type LanguageId } from './languages'
   import { settings } from '../../lib/stores/settings.svelte'
+  import { savesAsRoot, sudoOpen } from './root'
   import { backupFor } from './save'
 
   let { win }: AppProps = $props()
@@ -34,6 +46,10 @@
     name: string
     state: 'loading' | 'ready' | 'error'
     error?: string
+    /** The read was refused for lack of rights: sudo may read it. */
+    denied?: boolean
+    /** Read through sudo, once the user saw the command. */
+    rootRead?: RootReadPlan
     /** Text as read; edits live in the editor until saved. */
     doc: string
     language: LanguageId
@@ -43,6 +59,8 @@
     dirty: boolean
     /** Saving would fail (permissions); the file opens read-only. */
     access?: Access
+    /** The user chose to edit it anyway: saves go through sudo (ADR 0018). */
+    asRoot?: boolean
     /** Bumped when the text is reloaded, so the editor starts over. */
     version: number
     saving?: boolean
@@ -68,6 +86,11 @@
     const existing = tabs.find((x) => x.path === req.path)
     if (existing) {
       activeId = existing.id
+      if (req.asRoot) {
+        const step = sudoOpen(existing)
+        if (step === 'read') void askRootRead(existing.id)
+        else if (step === 'edit') existing.asRoot = true
+      }
       if (req.line) views[existing.id]?.goToLine(req.line)
       return
     }
@@ -86,7 +109,34 @@
     }
     tabs.push(tab)
     activeId = tab.id
-    void load(tab.id)
+    if (req.asRoot) void askRootRead(tab.id)
+    else void load(tab.id)
+  }
+
+  /** A read through sudo waiting on its confirmation, which shows the exact command. */
+  let rootReadAsk = $state.raw<{ tab: Tab; plan: RootReadPlan } | null>(null)
+
+  async function askRootRead(id: number) {
+    const tab = tabs.find((x) => x.id === id)
+    if (!tab) return
+    try {
+      rootReadAsk = { tab, plan: await filesPlanReadAsRoot(tab.path) }
+    } catch (e) {
+      tab.error = toUserError(e).message
+      tab.state = 'error'
+    }
+  }
+
+  function answerRootRead(ok: boolean) {
+    const a = rootReadAsk
+    rootReadAsk = null
+    if (!a) return
+    if (ok) {
+      a.tab.rootRead = a.plan
+      void load(a.tab.id)
+    } else if (a.tab.state === 'loading') {
+      closeTab(a.tab.id)
+    }
   }
 
   async function load(id: number) {
@@ -98,6 +148,8 @@
         ? await Promise.all([readText(tab), filesAccess(win.serverID, tab.path)])
         : [mockRead(tab.path), mockAccess(tab.path)]
       tab.access = access
+      // Opened with sudo: ready to save as root, not read-only.
+      if (tab.rootRead && savesAsRoot(access)) tab.asRoot = true
       const nl = text.indexOf('\n')
       tab.language = detectLanguage(tab.path, nl === -1 ? text : text.slice(0, nl))
       tab.doc = text
@@ -105,8 +157,16 @@
       tab.version++
       tab.state = 'ready'
     } catch (e) {
-      tab.error =
-        e instanceof Error && e.message === 'binary' ? t.editor.binary : toUserError(e).message
+      const ue = toUserError(e)
+      if (e instanceof Error && e.message === 'canceled') {
+        // No sudo after all: back to the refusal that offered it, or nothing.
+        tab.rootRead = undefined
+        if (!tab.error) closeTab(id)
+        tab.state = 'error'
+        return
+      }
+      tab.error = e instanceof Error && e.message === 'binary' ? t.editor.binary : ue.message
+      tab.denied = ue.code === 'FS_PERMISSION_DENIED' && !tab.rootRead
       tab.state = 'error'
     }
   }
@@ -118,8 +178,17 @@
   }
 
   function readOnly(tab: Tab): boolean {
-    return tab.access ? !tab.access.writable : false
+    return tab.access ? !tab.access.writable && !tab.asRoot : false
   }
+
+  /** A save as root waiting on its confirmation, which shows the exact command. */
+  let rootSave = $state.raw<{
+    tab: Tab
+    plan: RootSavePlan
+    data: Uint8Array
+    opts: SaveOpts
+    done: (ok: boolean) => void
+  } | null>(null)
 
   /** Opens a terminal in the file's folder with sudoedit typed, not run. */
   function editWithSudo(tab: Tab) {
@@ -132,7 +201,15 @@
   }
 
   async function readText(tab: Tab): Promise<string> {
-    const { data, ...file } = await filesRead(win.serverID, tab.path)
+    const plan = tab.rootRead
+    let read: FileContent | null = null
+    if (plan) {
+      const run = async () => void (read = await filesReadAsRoot(win.serverID, tab.path))
+      if (!(await withSudo(win.serverID, plan.sudo, run)) || !read) throw new Error('canceled')
+    } else {
+      read = await filesRead(win.serverID, tab.path)
+    }
+    const { data, ...file } = read as FileContent
     const text = decodeText(data)
     if (text === null) throw new Error('binary')
     tab.file = file
@@ -157,10 +234,14 @@
       const data = new TextEncoder().encode(view.getText())
       const expect =
         overwrite || !tab.file ? undefined : { modTime: tab.file.modTime, size: tab.file.size }
-      const res = await filesSave(win.serverID, tab.path, data, {
-        backup: backupFor(tab.path, settings.editorBackup),
-        expect,
-      })
+      const opts: SaveOpts = { backup: backupFor(tab.path, settings.editorBackup), expect }
+      const res = tab.asRoot
+        ? await saveAsRoot(tab, data, opts)
+        : await filesSave(win.serverID, tab.path, data, opts)
+      if (!res) {
+        tab.notice = undefined
+        return false
+      }
       tab.file = res.entry
       tab.dirty = false
       tab.notice = {
@@ -175,10 +256,42 @@
       if (ue.code === 'FS_CHANGED') changedId = tab.id
       // Permissions changed, or the owner could not be kept: stop editing.
       if (ue.code === 'FS_PERMISSION_DENIED' && tab.access) tab.access.writable = false
+      // No sudo after all, or a path Davish never writes as root.
+      if (ue.code === 'CMD_NEEDS_ROOT' || ue.code === 'FS_PROTECTED') {
+        tab.asRoot = false
+      }
       return false
     } finally {
       tab.saving = false
     }
+  }
+
+  /**
+   * Saves as root: shows the exact command, then runs it through sudo once
+   * confirmed. null when the user cancels. Terminal gets sudoedit, never
+   * the command itself: it reads the text on stdin, which a terminal would
+   * wait for, and an early Ctrl-D there would empty the file.
+   */
+  async function saveAsRoot(
+    tab: Tab,
+    data: Uint8Array,
+    opts: SaveOpts,
+  ): Promise<SaveResult | null> {
+    const plan = await filesPlanSaveAsRoot(win.serverID, tab.path, opts)
+    if (!(await new Promise<boolean>((done) => (rootSave = { tab, plan, data, opts, done }))))
+      return null
+    let res: SaveResult | null = null
+    const run = async () =>
+      void (res = await filesSaveAsRoot(win.serverID, tab.path, data, opts, plan))
+    if (!(await withSudo(win.serverID, plan.sudo, run, tab.access?.sudoEdit ?? plan.sudo)))
+      return null
+    return res
+  }
+
+  function answerRootSave(ok: boolean) {
+    const r = rootSave
+    rootSave = null
+    r?.done(ok)
   }
 
   function requestCloseTab(id: number) {
@@ -235,6 +348,17 @@
     if (activeId === id) activeId = tabs[Math.min(i, tabs.length - 1)]?.id ?? null
   }
 
+  // Save and Find act on the open tab. CodeEditor's key handler runs them
+  // from inside CodeMirror, Desktop's dispatcher from the rest of the window.
+  const onActive = (run: (tab: Tab) => void) => ({
+    run: () => active && run(active),
+    when: () => active !== undefined,
+  })
+  useCommands({
+    'editor.save': onActive((tab) => void save(tab)),
+    'editor.find': onActive((tab) => views[tab.id]?.find()),
+  })
+
   // Files asked for before this window existed, then any asked for later.
   for (const req of untrack(() => editorRequests.take(win.serverID))) open(req)
   $effect(() => {
@@ -269,6 +393,12 @@
     {/each}
   </div>
   <span class="spacer"></span>
+  <!-- A phone has no ⌘S: a Save button while the file has changes. -->
+  {#if import.meta.env.MODE === 'mobile' && active?.dirty}
+    <button class="btn btn-primary phone-save" onclick={() => active && void save(active)}
+      >{t.editor.save}</button
+    >
+  {/if}
 </TitleBar>
 
 <div class="body">
@@ -283,15 +413,28 @@
         <div class="failed">
           <Empty icon="warning" title={tab.error ?? ''} />
           <button class="btn" onclick={() => void load(tab.id)}>{t.editor.retry}</button>
+          {#if tab.denied && !servers.sftpOnly(win.serverID)}
+            <button class="btn" onclick={() => void askRootRead(tab.id)}
+              >{t.files.openWithSudo}</button
+            >
+          {/if}
         </div>
       {:else}
         {#if readOnly(tab)}
           <div class="readonly" role="note">
             <Icon name="lock" size={14} strokeWidth={2.2} />
             <span>{t.editor.readOnlyBody}</span>
-            <button class="btn" title={t.editor.sudoHint} onclick={() => editWithSudo(tab)}
-              >{t.editor.sudo}</button
-            >
+            {#if !servers.sftpOnly(win.serverID)}
+              <button class="btn" onclick={() => (tab.asRoot = true)}>{t.editor.editAsRoot}</button>
+              <button class="btn" title={t.editor.sudoHint} onclick={() => editWithSudo(tab)}
+                >{t.editor.sudo}</button
+              >
+            {/if}
+          </div>
+        {:else if tab.asRoot}
+          <div class="readonly" role="note">
+            <Icon name="key" size={14} strokeWidth={2.2} />
+            <span>{t.editor.asRootBody}</span>
           </div>
         {/if}
         {#key tab.version}
@@ -308,7 +451,6 @@
                 tab.notice = undefined
               }
             }}
-            onsave={() => void save(tab)}
           />
         {/key}
       {/if}
@@ -381,6 +523,32 @@
     >
   {/snippet}
 </Dialog>
+
+<!-- A read as root shows the exact command first too; it only reads. -->
+<ConfirmCommand
+  command={rootReadAsk?.plan.sudo ?? null}
+  title={rootReadAsk ? t.editor.rootReadTitle(rootReadAsk.tab.name) : ''}
+  body={t.files.rootReadBody}
+  action={t.editor.rootReadAction}
+  tone="primary"
+  onclose={() => answerRootRead(false)}
+  onconfirm={() => answerRootRead(true)}
+/>
+
+<!-- A save as root shows the exact command first (.claude/docs/SECURITY.md). No
+     Terminal button: the command reads the text on stdin. -->
+<ConfirmCommand
+  command={rootSave?.plan.sudo ?? null}
+  title={rootSave ? t.editor.rootSaveTitle(rootSave.tab.name) : ''}
+  body={t.editor.rootSaveBody}
+  action={t.editor.rootSaveAction}
+  tone="primary"
+  note={rootSave?.plan.backup
+    ? t.editor.rootSaveBackup(rootSave.plan.backup)
+    : t.editor.rootSaveNoBackup}
+  onclose={() => answerRootSave(false)}
+  onconfirm={() => answerRootSave(true)}
+/>
 
 <style>
   .readonly {
@@ -555,5 +723,9 @@
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .phone-save {
+    margin-inline-end: 8px;
   }
 </style>

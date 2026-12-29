@@ -1,6 +1,8 @@
 <script lang="ts">
   import type { Snippet } from 'svelte'
 
+  import { claimBack } from './backStack'
+
   interface Props {
     open: boolean
     title: string
@@ -20,6 +22,10 @@
     if (!el) return
     if (open && !el.open) el.showModal()
     if (!open && el.open) el.close()
+  })
+  // Android's Back closes it, as Esc does (backStack.ts).
+  $effect(() => {
+    if (import.meta.env.MODE === 'mobile' && open && el) return claimBack(el, () => onclose(), true)
   })
 </script>
 
@@ -46,6 +52,8 @@
     border-radius: var(--menu-radius);
     color: var(--fg);
     max-height: calc(100vh - 80px);
+    /* A phone is narrower than most dialogs: keep 12px of screen each side. */
+    max-width: calc(100vw - 64px);
     overflow-y: auto;
   }
 

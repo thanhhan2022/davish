@@ -11,7 +11,11 @@ func (a *App) TransferPickFiles(title string) ([]string, error) {
 	if err := a.lock.Check(); err != nil {
 		return nil, err
 	}
-	return runtime.OpenMultipleFilesDialog(a.ctx, runtime.OpenDialogOptions{Title: title})
+	ctx, err := a.desktop()
+	if err != nil {
+		return nil, err
+	}
+	return runtime.OpenMultipleFilesDialog(ctx, runtime.OpenDialogOptions{Title: title})
 }
 
 // TransferPickFolder asks the user for a folder to upload; empty when canceled.
@@ -19,12 +23,19 @@ func (a *App) TransferPickFolder(title string) (string, error) {
 	if err := a.lock.Check(); err != nil {
 		return "", err
 	}
-	return runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: title})
+	ctx, err := a.desktop()
+	if err != nil {
+		return "", err
+	}
+	return runtime.OpenDirectoryDialog(ctx, runtime.OpenDialogOptions{Title: title})
 }
 
 // TransferPlanUpload reports which local paths clash with names in dir,
 // and what replacing each would run.
 func (a *App) TransferPlanUpload(serverID, dir string, locals []string) ([]transfer.UploadItem, error) {
+	if err := a.lock.Check(); err != nil {
+		return nil, err
+	}
 	return a.transfers.PlanUpload(a.ctx, serverID, dir, locals)
 }
 

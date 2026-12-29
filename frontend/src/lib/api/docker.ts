@@ -1,6 +1,6 @@
 // Typed wrappers for the Docker bindings (internal/app/docker.go).
 import * as App from '../../../wailsjs/go/app/App'
-import { docker } from '../../../wailsjs/go/models'
+import type { docker } from '../../../wailsjs/go/models'
 
 /** rm deletes a stopped container. */
 export type ContainerAction = 'start' | 'stop' | 'restart' | 'rm'
@@ -46,6 +46,12 @@ export interface ContainerDetail {
   oomKilled: boolean
   /** healthy, unhealthy, starting; empty without a health check. */
   health: string
+  /** The check's own command (CMD-SHELL …), when the container has one. */
+  healthTest?: string[]
+  /** What the check last printed: why "unhealthy", in its own words. */
+  healthOutput?: string
+  /** Failed attempts in a row. */
+  healthFails?: number
   /** RFC 3339, empty if it never ran. */
   startedAt: string
   restarts: number
@@ -85,8 +91,11 @@ export const dockerInspect = (serverID: string, name: string): Promise<Container
 export const dockerLogs = (serverID: string, name: string): Promise<LogLine[]> =>
   App.DockerLogs(serverID, name).then((l) => l.lines)
 
-export const dockerPlan = (name: string, action: ContainerAction): Promise<ActionPlan> =>
-  App.DockerPlan(name, action) as Promise<ActionPlan>
+export const dockerPlan = (
+  serverID: string,
+  name: string,
+  action: ContainerAction,
+): Promise<ActionPlan> => App.DockerPlan(serverID, name, action) as Promise<ActionPlan>
 
 export const dockerAct = (serverID: string, name: string, action: ContainerAction): Promise<void> =>
   App.DockerAct(serverID, name, action)
@@ -140,7 +149,26 @@ export const imageRef = (i: Image): string => (i.dangling ? i.id : `${i.reposito
 export const dockerImages = (serverID: string): Promise<Image[]> => App.DockerImages(serverID)
 export const dockerImage = (serverID: string, ref: string): Promise<ImageDetail> =>
   App.DockerImage(serverID, ref)
-export const dockerPlanImage = (ref: string): Promise<ImagePlan> => App.DockerPlanImage(ref)
+export const dockerPlanImage = (serverID: string, ref: string): Promise<ImagePlan> =>
+  App.DockerPlanImage(serverID, ref)
+
+/** The container CLI the Docker app talks to on a server (internal/docker, ADR 0039). */
+export interface Runtime {
+  bin: 'docker' | 'podman'
+  /** Set when it answers as Podman, a docker from podman-docker included. */
+  podman: boolean
+}
+
+export interface Runtimes {
+  available: Runtime[]
+  current: Runtime
+}
+
+export const dockerRuntimes = (serverID: string): Promise<Runtimes> =>
+  App.DockerRuntimes(serverID) as Promise<Runtimes>
+
+export const dockerUseRuntime = (serverID: string, bin: Runtime['bin']): Promise<void> =>
+  App.DockerUseRuntime(serverID, bin)
 export const dockerRemoveImage = (serverID: string, ref: string, command: string): Promise<void> =>
   App.DockerRemoveImage(serverID, ref, command)
 
@@ -164,7 +192,8 @@ export interface VolumePlan {
 }
 
 export const dockerVolumes = (serverID: string): Promise<Volume[]> => App.DockerVolumes(serverID)
-export const dockerPlanVolume = (name: string): Promise<VolumePlan> => App.DockerPlanVolume(name)
+export const dockerPlanVolume = (serverID: string, name: string): Promise<VolumePlan> =>
+  App.DockerPlanVolume(serverID, name)
 export const dockerRemoveVolume = (
   serverID: string,
   name: string,
@@ -207,19 +236,21 @@ export interface RunPlan {
   public: string[]
 }
 
-export const dockerPullCommand = (ref: string): Promise<string> => App.DockerPullCommand(ref)
+export const dockerPullCommand = (serverID: string, ref: string): Promise<string> =>
+  App.DockerPullCommand(serverID, ref)
 
-export const dockerPlanRun = (spec: RunSpec): Promise<RunPlan> =>
-  App.DockerPlanRun(docker.RunSpec.createFrom(spec))
+export const dockerPlanRun = (serverID: string, spec: RunSpec): Promise<RunPlan> =>
+  App.DockerPlanRun(serverID, spec as docker.RunSpec)
 
 export type ComposeAction = 'up' | 'down' | 'pull' | 'restart'
 
 export const dockerComposeCommand = (
+  serverID: string,
   project: string,
   dir: string,
   file: string,
   action: ComposeAction,
-): Promise<string> => App.DockerComposeCommand(project, dir, file, action)
+): Promise<string> => App.DockerComposeCommand(serverID, project, dir, file, action)
 
 export type StackTemplate = 'blank' | 'web-db' | 'app-redis'
 
@@ -246,6 +277,32 @@ export const dockerCreate = (
   kind: 'network' | 'volume',
   name: string,
 ): Promise<void> => App.DockerCreate(serverID, kind, name)
+
+/** Where Docker keeps data and what each container mounts (internal/docker.DiskUse). */
+export interface DiskUse {
+  version: string
+  rootDir: string
+  mounts: {
+    container: string
+    project?: string
+    type: 'volume' | 'bind'
+    name?: string
+    source: string
+    dest: string
+  }[]
+}
+
+export const dockerDiskUse = (serverID: string): Promise<DiskUse> =>
+  App.DockerDiskUse(serverID) as Promise<DiskUse>
+
+/** A compose project's own icon (a data: URL) or the framework its code uses. */
+export interface StackIcon {
+  icon?: string
+  tech?: string
+}
+
+export const dockerStackIcon = (serverID: string, dir: string): Promise<StackIcon> =>
+  App.DockerStackIcon(serverID, dir)
 
 export const dockerRunCommand = (serverID: string, name: string): Promise<RunPlan> =>
   App.DockerRunCommand(serverID, name)

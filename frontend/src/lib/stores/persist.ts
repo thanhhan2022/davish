@@ -12,8 +12,11 @@ let cache: Map<string, unknown> | null = null
 // Writes go out one at a time so an older value never lands after a newer one.
 let writing: Promise<void> = Promise.resolve()
 
+/** Reads settings.json into memory. Called again after Go wrote the file (an
+ * import), it first lets the saves on their way land, then reads it afresh. */
 export async function initPersist(): Promise<void> {
   if (!hasRuntime) return
+  await writing
   let stored: Record<string, string> = {}
   try {
     stored = await settingsLoad()
@@ -69,6 +72,15 @@ export function load<T>(key: string, fallback: T): T {
     return { ...fallback, ...(stored as T) }
   }
   return stored as T
+}
+
+/**
+ * The stored value as it is, undefined when there is none: for a store
+ * that checks the shape itself. load() merges over a fallback of the same
+ * type, so a list stored under a null fallback would read as the fallback.
+ */
+export function loadRaw(key: string): unknown {
+  return read(key)
 }
 
 export function save(key: string, value: unknown): void {

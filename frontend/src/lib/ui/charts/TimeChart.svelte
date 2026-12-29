@@ -131,10 +131,14 @@
       {/if}
       <line class="grid base" x1="0" x2={width} y1={padTop + plotH} y2={padTop + plotH} />
 
-      {#each paths as p, i (i)}
-        <path d={p.area} fill={p.color} class="area" />
-        <path d={p.line} stroke={p.color} class="line" class:thin={compact} />
-      {/each}
+      <!-- The sample just before the left edge sits at a negative x; the nested
+           svg clips it so the line stops at the chart edge, not the card's. -->
+      <svg class="plot" {width} {height}>
+        {#each paths as p, i (i)}
+          <path d={p.area} fill={p.color} class="area" />
+          <path d={p.line} stroke={p.color} class="line" class:thin={compact} />
+        {/each}
+      </svg>
 
       {#if hovered}
         <line
@@ -173,7 +177,7 @@
       {#each series as se, i (i)}
         <span class="row">
           <span class="key" style:background={se.color}></span>
-          <strong>{format(se.value(hovered))}</strong>
+          <strong dir="auto">{format(se.value(hovered))}</strong>
           {#if series.length > 1}<span class="name">{se.label}</span>{/if}
         </span>
       {/each}
@@ -202,6 +206,10 @@
     overflow: visible;
   }
 
+  .plot {
+    overflow: hidden;
+  }
+
   .grid {
     stroke: var(--chart-grid);
     stroke-width: 1;
@@ -209,6 +217,9 @@
   }
 
   .tick {
+    /* The axis coordinates always run from the physical left to the right. */
+    direction: ltr;
+    unicode-bidi: plaintext;
     font-size: var(--text-xxs);
     fill: var(--fg-subtle);
     font-variant-numeric: tabular-nums;

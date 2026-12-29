@@ -1,5 +1,9 @@
 dist/
+dist-mobile/
 node_modules/
 wailsjs/
 package-lock.json
 src/lib/ui/icons.ts
+src/lib/ui/techIcons.ts
+src/lib/ui/osIcons.ts
+src/lib/ui/brandIcons.ts

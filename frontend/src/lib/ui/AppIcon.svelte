@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { AppId } from '../../apps/types'
+  import { brandMarks } from './brandIcons.svelte'
   import Icon from './Icon.svelte'
 
   interface Props {
@@ -14,10 +15,21 @@
   const uid = $props.id()
   const ref = (name: string) => `${uid}-${name}`
   const url = (name: string) => `url(#${ref(name)})`
+
+  // The Viewer's artwork loads on first use (apps/viewer/icon.ts) and
+  // replaces the plain square drawn until then.
+  const drawViewer = (g: SVGGElement) =>
+    void import('../../apps/viewer/icon').then((m) => (g.innerHTML = m.viewerIcon(uid)))
+
+  // The Ollama mark is too large for the first screen (brandIcons); it loads
+  // with the first tile that shows it, on its background drawn until then.
+  $effect(() => {
+    if (id === 'ollama') brandMarks.load()
+  })
 </script>
 
 <!--
-  App icons (docs/adr/0003-app-icon-artwork.md) on a 64×64 grid. Davish's own
+  App icons (.claude/docs/adr/0003-app-icon-artwork.md) on a 64×64 grid. Davish's own
   apps get drawn artwork: one bold, filled shape on a rich gradient. Apps that
   manage a third-party tool show that tool's official mark. Colors here are
   artwork, not UI tokens.
@@ -143,16 +155,31 @@
     <g transform="translate(13 13)" style:color="#f05032">
       <Icon name="brandGit" size={38} />
     </g>
-  {:else if id === 'ports'}
+  {:else if id === 'ollama'}
+    <!-- Third-party tool: its official mark, unmodified, in its brand color (ADR 0003). -->
     <defs>
       <linearGradient id={ref('bg')} x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0" stop-color="#7ab8ff" />
-        <stop offset="1" stop-color="#2156c9" />
+        <stop offset="0" stop-color="#ffffff" />
+        <stop offset="1" stop-color="#ececec" />
+      </linearGradient>
+    </defs>
+    <rect width="64" height="64" fill={url('bg')} />
+    {#if brandMarks.defs}
+      <g transform="translate(14 12)" style:color="#000000">
+        <Icon def={brandMarks.defs.ollama} size={36} />
+      </g>
+    {/if}
+  {:else if id === 'ports'}
+    <!-- A network socket on violet: Transfers has the arrows on blue. -->
+    <defs>
+      <linearGradient id={ref('bg')} x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#b9a4ff" />
+        <stop offset="1" stop-color="#5b3cc4" />
       </linearGradient>
     </defs>
     <rect width="64" height="64" fill={url('bg')} />
     <g transform="translate(14 14)" style:color="#ffffff">
-      <Icon name="network" size={36} strokeWidth={2.4} />
+      <Icon name="ethernetPort" size={36} strokeWidth={2.2} />
     </g>
   {:else if id === 'disk'}
     <defs>
@@ -247,6 +274,10 @@
       <path d="M25.5 44h13L32 57Z" fill="#ffe0c2" stroke="#ffe0c2" stroke-linejoin="round" />
       <path d="M29.6 52.2h4.8L32 57Z" fill="#2b2b33" />
     </g>
+  {:else if id === 'viewer'}
+    <!-- Drawn in its own chunk, loaded on first use: the Viewer opens from
+         Files, never from the first screen. -->
+    <g use:drawViewer><rect width="64" height="64" fill="#6a3df0" /></g>
   {:else if id === 'settings'}
     <defs>
       <linearGradient id={ref('bg')} x1="0" y1="0" x2="0" y2="1">
@@ -304,6 +335,79 @@
     <path d="M32 9c8 6 12 15 11 26l5 7-7 1-3 6h-12l-3-6-7-1 5-7c-1-11 3-20 11-26z" fill="#fff" />
     <circle cx="32" cy="27" r="5" fill="#1f9d55" />
     <path d="M27 52c1 3 3 5 5 5s4-2 5-5" fill="#ffd166" />
+  {:else if id === 'servers'}
+    <defs>
+      <linearGradient id={ref('bg')} x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#7c8cff" />
+        <stop offset="1" stop-color="#3a3fc4" />
+      </linearGradient>
+    </defs>
+    <rect width="64" height="64" fill={url('bg')} />
+    {#each [[10, 11, '#34c77b', 16], [34, 11, '#34c77b', 11], [10, 35, '#ffb020', 13], [34, 35, '#c3c8d4', 0]] as const as [x, y, dot, bar] (`${x}-${y}`)}
+      <rect {x} y={y + 1.5} width="20" height="18" rx="4.5" fill="#1d1f8a" opacity="0.3" />
+      <rect {x} {y} width="20" height="18" rx="4.5" fill="#fff" />
+      <circle cx={x + 5.5} cy={y + 5.5} r="2.6" fill={dot} />
+      <rect x={x + 4} y={y + 11} width="12" height="3" rx="1.5" fill="#e3e6f2" />
+      {#if bar}<rect
+          x={x + 4}
+          y={y + 11}
+          width={bar * 0.75}
+          height="3"
+          rx="1.5"
+          fill="#5a63e8"
+        />{/if}
+    {/each}
+  {:else if id === 'snippets'}
+    <defs>
+      <linearGradient id={ref('bg')} x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#2c3140" />
+        <stop offset="1" stop-color="#0f1116" />
+      </linearGradient>
+    </defs>
+    <rect width="64" height="64" fill={url('bg')} />
+    {#each [[13, '#5ef0a0', 26], [27, '#ffd166', 20], [41, '#7cc4ff', 23]] as const as [y, color, w] (y)}
+      <rect x="10" {y} width="44" height="10" rx="5" fill="#ffffff12" />
+      <path
+        d="M15 {y + 2.5}l3 2.5-3 2.5"
+        fill="none"
+        stroke={color}
+        stroke-width="2.4"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+      <rect x="22" y={y + 3.5} width={w} height="3" rx="1.5" fill="#fff" opacity="0.85" />
+    {/each}
+  {:else if id === 'widgets'}
+    <defs>
+      <linearGradient id={ref('bg')} x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#c9f25a" />
+        <stop offset="1" stop-color="#3f9a1a" />
+      </linearGradient>
+    </defs>
+    <rect width="64" height="64" fill={url('bg')} />
+    <g fill="#1d5a0a" opacity="0.25">
+      <rect x="10" y="12" width="26" height="23" rx="6" />
+      <rect x="40" y="12" width="14" height="23" rx="6" />
+      <rect x="10" y="39" width="44" height="17" rx="6" />
+    </g>
+    <g fill="#fff">
+      <rect x="10" y="10" width="26" height="23" rx="6" />
+      <rect x="40" y="10" width="14" height="23" rx="6" />
+      <rect x="10" y="37" width="44" height="17" rx="6" />
+    </g>
+    <path
+      d="M15 27 21 21 26 24 31 16"
+      fill="none"
+      stroke="#2a8a2e"
+      stroke-width="2.6"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <circle cx="31" cy="16" r="2.6" fill="#ffc83d" />
+    <rect x="44" y="15" width="6" height="13" rx="3" fill="#d8efc4" />
+    <rect x="44" y="21" width="6" height="7" rx="3" fill="#2a8a2e" />
+    <rect x="15" y="43" width="34" height="5" rx="2.5" fill="#d8efc4" />
+    <rect x="15" y="43" width="22" height="5" rx="2.5" fill="#2a8a2e" />
   {:else if id === 'audit'}
     <defs>
       <linearGradient id={ref('bg')} x1="0" y1="0" x2="0" y2="1">
@@ -345,6 +449,34 @@
       <rect x="37" y="35" width="4.5" height="5" rx="1.5" />
     </g>
     <circle cx="23.5" cy="40.5" r="4.2" fill="#123c40" />
+  {:else if id === 'access'}
+    <!-- A visitor's badge with a clock: access that ends by itself. -->
+    <defs>
+      <linearGradient id={ref('bg')} x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#8f86ff" />
+        <stop offset="1" stop-color="#3b2fb5" />
+      </linearGradient>
+      <linearGradient id={ref('gold')} x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#ffe08a" />
+        <stop offset="1" stop-color="#e8a317" />
+      </linearGradient>
+    </defs>
+    <rect width="64" height="64" fill={url('bg')} />
+    <rect x="24" y="9" width="16" height="7" rx="3" fill="#2a2183" />
+    <rect x="11" y="13" width="42" height="34" rx="8" fill="#ffffff" />
+    <circle cx="24" cy="27" r="5.5" fill="#3b2fb5" />
+    <path d="M14.5 40c1.2-5.2 5-8 9.5-8s8.3 2.8 9.5 8Z" fill="#3b2fb5" />
+    <rect x="35" y="22" width="12" height="4" rx="2" fill="#c9c4ff" />
+    <rect x="35" y="29" width="9" height="4" rx="2" fill="#c9c4ff" />
+    <circle cx="45" cy="45" r="11" fill={url('gold')} stroke="#3b2fb5" stroke-width="2.5" />
+    <path
+      d="M45 39v6.5l4 2.5"
+      fill="none"
+      stroke="#3b2fb5"
+      stroke-width="3"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
   {:else if id === 'packages'}
     <defs>
       <linearGradient id={ref('bg')} x1="0" y1="0" x2="0" y2="1">
@@ -357,6 +489,36 @@
     <path d="M32 33 51 22v21L32 53Z" fill="#f2c79a" />
     <path d="M32 33 13 22v21l19 10Z" fill="#fde3c4" />
     <path d="M22.5 17 41.5 27.5v7l-4-2v-5.3L18.5 19Z" fill="#b8540f" opacity="0.85" />
+  {:else if id === 'assistant'}
+    <defs>
+      <linearGradient id={ref('bg')} x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#ff9ac1" />
+        <stop offset="1" stop-color="#6a45e8" />
+      </linearGradient>
+      <linearGradient id={ref('star')} x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#ff6fa8" />
+        <stop offset="1" stop-color="#6a45e8" />
+      </linearGradient>
+    </defs>
+    <rect width="64" height="64" fill={url('bg')} />
+    <path
+      d="M17 13h30a7 7 0 0 1 7 7v17a7 7 0 0 1-7 7H31l-10 8.5V44h-4a7 7 0 0 1-7-7V20a7 7 0 0 1 7-7Z"
+      fill="#3a1d8a"
+      opacity="0.25"
+      transform="translate(0 2)"
+    />
+    <path
+      d="M17 13h30a7 7 0 0 1 7 7v17a7 7 0 0 1-7 7H31l-10 8.5V44h-4a7 7 0 0 1-7-7V20a7 7 0 0 1 7-7Z"
+      fill="#fff"
+    />
+    <path
+      d="M32 18.5c.9 5.2 3.3 7.6 8.5 8.5-5.2.9-7.6 3.3-8.5 8.5-.9-5.2-3.3-7.6-8.5-8.5 5.2-.9 7.6-3.3 8.5-8.5Z"
+      fill={url('star')}
+    />
+    <path
+      d="M43 16c.4 2 1.3 2.9 3.3 3.3-2 .4-2.9 1.3-3.3 3.3-.4-2-1.3-2.9-3.3-3.3 2-.4 2.9-1.3 3.3-3.3Z"
+      fill="#ffb4cf"
+    />
   {:else if id === 'launchpad'}
     <defs>
       <linearGradient id={ref('bg')} x1="0" y1="0" x2="0" y2="1">

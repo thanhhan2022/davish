@@ -25,6 +25,12 @@ export interface PortList {
   ports: Port[]
   root: boolean
   firewall: Firewall
+  /** The read as the user left something out: another user's process, ufw. */
+  needsRoot?: boolean
+  /** This user may read again as root, now or with a password. */
+  canSudo?: boolean
+  /** The whole read as root, for the prompt to show. */
+  sudoRead?: string
 }
 
 /** A server port forwarded to 127.0.0.1:localPort on this machine. */
@@ -43,6 +49,9 @@ export interface Tunnel {
 export const portsList = (serverID: string): Promise<PortList> =>
   App.PortsList(serverID) as Promise<PortList>
 
+export const portsListAsRoot = (serverID: string): Promise<PortList> =>
+  App.PortsListAsRoot(serverID) as Promise<PortList>
+
 export const portsProbe = (
   serverID: string,
   host: string,
@@ -60,13 +69,17 @@ export const tunnelStart = (
 export const tunnelStop = (id: string): Promise<void> => App.TunnelStop(id)
 export const tunnelList = (): Promise<Tunnel[]> => App.TunnelList()
 
-/** A server port opened in the Browser app (docs/adr/0008-in-app-browser.md). */
+/** A server port opened in the Browser app (.claude/docs/adr/0008-in-app-browser.md). */
 export interface Site {
   serverID: string
   remotePort: number
   localPort: number
-  /** Must be in the first URL the frame loads. */
+  /** The proxy's address: 127.0.0.1:<port>, or s<id>.localhost:<port> when external. */
+  host: string
+  /** Must be in the first URL the frame loads; when external, it works once. */
   token: string
+  /** Pages open in the user's browser, never in a frame (Linux; ADR 0008). */
+  external: boolean
 }
 
 export const browserOpen = (serverID: string, port: number): Promise<Site> =>

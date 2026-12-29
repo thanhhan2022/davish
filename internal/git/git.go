@@ -22,6 +22,7 @@ const app = "git"
 // Runner runs a command on a server and records it in the audit log.
 type Runner interface {
 	RunLine(ctx context.Context, serverID, app, line string) (audit.Result, error)
+	RunInput(ctx context.Context, serverID, app, line string, stdin []byte) (audit.Result, error)
 }
 
 // Service reads repositories on each server.
@@ -51,13 +52,23 @@ const (
 type Repo struct {
 	Path string `json:"path"`
 	Name string `json:"name"`
+	// Host and Owner come from the origin remote (github.com, octocat),
+	// to group repositories by the account or org they belong to. Both
+	// are empty without a remote Davish can read; the URL itself is never
+	// kept, as an https one may carry a token.
+	Host  string `json:"host"`
+	Owner string `json:"owner"`
 }
 
 // findLine builds the search: every .git (a folder, or a file for a
 // worktree or submodule) at most maxDepth below a root, not looking into
 // node_modules, vendor or hidden folders such as ~/.nvm, which is itself a
 // clone. -mindepth 1 keeps a root that is hidden, or a repo itself, from
-// being pruned. Missing roots are fine, so errors are dropped.
+// being pruned. Missing roots are fine, so errors are dropped. Each hit is
+// printed with its origin URL after a unit separator; a .git file
+// (worktree, submodule) has no config there, so its URL is empty. Without git
+// it prints noGit instead, so the app offers to install git rather than
+// showing no repositories.
 func findLine(extra []string) string {
 	roots := []string{`"$HOME"`}
 	for _, r := range Roots {
@@ -66,11 +77,16 @@ func findLine(extra []string) string {
 	for _, r := range extra {
 		roots = append(roots, shellx.Quote(r))
 	}
-	return `timeout 15 find ` + strings.Join(roots, " ") +
+	return `command -v git >/dev/null 2>&1 || { echo ` + noGit + `; exit 0; }; ` +
+		`timeout 15 find ` + strings.Join(roots, " ") +
 		` -mindepth 1 -maxdepth ` + strconv.Itoa(maxDepth) +
 		` \( -name .git -print -prune \) -o \( -name node_modules -o -name vendor -o -name '.?*' \) -prune` +
-		` 2>/dev/null | head -n ` + strconv.Itoa(maxRepos) + `; true`
+		` 2>/dev/null | head -n ` + strconv.Itoa(maxRepos) +
+		` | while IFS= read -r g; do printf '%s\037%s\n' "$g" "$(git config -f "$g/config" --get remote.origin.url 2>/dev/null)"; done; true`
 }
+
+// noGit is what findLine prints when git is missing; no path ends so.
+const noGit = "davish:no-git"
 
 // checkExtra accepts absolute folders only, so a relative one cannot be
 // read as a find option, and no line breaks, which would split the output.
@@ -99,6 +115,9 @@ func (s *Service) Find(ctx context.Context, serverID string, extra []string) ([]
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(string(res.Stdout)) == noGit {
+		return nil, apperr.New(apperr.CmdMissing, "git is not installed on the server")
+	}
 	return parseFind(res.Stdout), nil
 }
 
@@ -107,13 +126,15 @@ func parseFind(out []byte) []Repo {
 	seen := map[string]bool{}
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	for sc.Scan() {
-		dir, ok := strings.CutSuffix(strings.TrimRight(sc.Text(), "\r"), "/.git")
+		hit, url, _ := strings.Cut(strings.TrimRight(sc.Text(), "\r"), "\x1f")
+		dir, ok := strings.CutSuffix(hit, "/.git")
 		// $HOME may sit under a root, or a user folder overlap one.
 		if !ok || dir == "" || seen[dir] {
 			continue
 		}
 		seen[dir] = true
-		repos = append(repos, Repo{Path: dir, Name: path.Base(dir)})
+		host, owner := remoteOwner(url)
+		repos = append(repos, Repo{Path: dir, Name: path.Base(dir), Host: host, Owner: owner})
 	}
 	slices.SortFunc(repos, func(a, b Repo) int { return strings.Compare(a.Path, b.Path) })
 	return repos

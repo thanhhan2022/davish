@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { Entry } from '../../lib/api/files'
+import { t } from '../../lib/i18n'
 import {
   baseName,
   crumbs,
@@ -11,6 +12,7 @@ import {
   parentPath,
   scrollToRow,
   sortEntries,
+  visibleEntries,
   visibleRows,
   within,
 } from './listing'
@@ -79,6 +81,23 @@ describe('sortEntries', () => {
     ])
   })
 
+  describe('with folder sizes', () => {
+    const three = [entry('a', true), entry('b', true), entry('c', true), entry('f', false, 5000)]
+    const bytes: Record<string, number | null> = { a: 10, b: 900, c: null }
+    const sorted = (key: 'name' | 'size' | 'modified', desc: boolean) =>
+      names(sortEntries(three, { key, desc }, (e) => bytes[e.name] ?? null))
+
+    it('sorts folders by size too, unknown ones last, all before the files', () => {
+      expect(sorted('size', true)).toEqual(['b', 'a', 'c', 'f'])
+      expect(sorted('size', false)).toEqual(['a', 'b', 'c', 'f'])
+    })
+
+    it('leaves the other orders alone', () => {
+      expect(sorted('name', true)).toEqual(['c', 'b', 'a', 'f'])
+      expect(sorted('modified', true)).toEqual(['a', 'b', 'c', 'f'])
+    })
+  })
+
   it('does not change its input', () => {
     const copy = [...list]
     sortEntries(list, { key: 'size', desc: false })
@@ -118,6 +137,29 @@ describe('filterEntries', () => {
   })
 })
 
+describe('visibleEntries', () => {
+  const all = [
+    entry('.env', false),
+    entry('.ssh', true),
+    entry('app.js', false),
+    entry('src', true),
+  ]
+
+  it('lists everything when hidden names are shown', () => {
+    expect(visibleEntries(all, true)).toBe(all)
+  })
+
+  it('drops the names that start with a dot, files and folders alike', () => {
+    expect(visibleEntries(all, false).map((e) => e.name)).toEqual(['app.js', 'src'])
+  })
+
+  it('keeps a dot that is not first', () => {
+    expect(
+      visibleEntries([entry('a.b', false), entry('..', true)], false).map((e) => e.name),
+    ).toEqual(['a.b'])
+  })
+})
+
 describe('paths', () => {
   it('joins without doubling the root slash', () => {
     expect(joinPath('/', 'etc')).toBe('/etc')
@@ -152,7 +194,7 @@ describe('paths', () => {
 })
 
 describe('formatModTime', () => {
-  const words = { today: 'Hôm nay', yesterday: 'Hôm qua' }
+  const words = t.files
   const now = new Date(2026, 9, 27, 10, 0)
   const at = (...args: [number, number, number, number, number]) =>
     new Date(...args).getTime() / 1000

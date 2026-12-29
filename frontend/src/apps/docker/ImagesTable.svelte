@@ -1,6 +1,7 @@
 <script lang="ts">
   import { type Image, type ImagePlan, imageRef } from '../../lib/api/docker'
   import { toUserError } from '../../lib/api/errors'
+  import { withSudo } from '../../lib/stores/sudoPrompt.svelte'
   import { formatBytes } from '../../lib/format'
   import { t } from '../../lib/i18n'
   import ActionMenu from '../../lib/ui/ActionMenu.svelte'
@@ -33,7 +34,7 @@
 
   async function run(i: Image) {
     try {
-      const p = await backend.planImage(imageRef(i))
+      const p = await backend.planImage(serverID, imageRef(i))
       openTerminalAt(serverID, undefined, p.run)
     } catch (e) {
       error = toUserError(e).message
@@ -43,7 +44,7 @@
   async function askRemove(i: Image) {
     error = ''
     try {
-      removing = { plan: await backend.planImage(imageRef(i)), image: i }
+      removing = { plan: await backend.planImage(serverID, imageRef(i)), image: i }
     } catch (e) {
       error = toUserError(e).message
     }
@@ -54,7 +55,13 @@
     removing = null
     if (!r) return
     try {
-      await backend.removeImage(serverID, r.plan.ref, r.plan.command)
+      const p = r.plan
+      if (
+        !(await withSudo(serverID, `sudo ${p.command}`, () =>
+          backend.removeImage(serverID, p.ref, p.command),
+        ))
+      )
+        return
       onchanged()
     } catch (e) {
       error = toUserError(e).message
@@ -85,7 +92,7 @@
   {#if images.length === 0}
     <p class="dk-empty">{all.length ? d.noMatch : d.none}</p>
   {:else}
-    <table class="dk-table">
+    <table class="dk-table dk-images">
       <thead>
         <tr>
           <th>{tb.name}</th>

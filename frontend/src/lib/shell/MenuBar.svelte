@@ -1,17 +1,24 @@
 <script lang="ts">
-  import { formatClock, formatGB, formatRate } from '../format'
-  import { t } from '../i18n'
-  import { metrics } from '../stores/metrics.svelte'
+  import { formatClock } from '../format'
+  import { lang, t } from '../i18n'
+  import { bindings } from '../keys/bindings.svelte'
+  import { LOCAL_ID, metrics } from '../stores/metrics.svelte'
   import { servers } from '../stores/servers.svelte'
   import { ui } from '../stores/ui.svelte'
-  import { level } from '../ui/charts/scale'
   import Icon from '../ui/Icon.svelte'
   import MenuDropdown from './MenuDropdown.svelte'
-  import { buildMenus } from './menuModel.svelte'
+  import { buildMenus, openApp } from './menuModel.svelte'
   import NotificationMenu from './NotificationMenu.svelte'
-  import { hasNativeTrafficLights, shortcut } from './platform'
+  import { toggleMaximizeWindow } from '../api/runtime'
+  import { hasNativeTrafficLights, needsWindowControls } from './platform'
   import ServerPicker from './ServerPicker.svelte'
+  import { mascotFor } from '../mascot/mood'
+  import MenuStat from './MenuStat.svelte'
+  import { statViews } from './menuStats'
+  import { settings } from '../stores/settings.svelte'
+  import { syncDot } from '../stores/syncDot.svelte'
   import SystemMenu from './SystemMenu.svelte'
+  import WindowControls from './WindowControls.svelte'
 
   let now = $state(new Date())
   const menus = $derived(buildMenus())
@@ -19,13 +26,25 @@
 
   function step(dir: -1 | 1) {
     const i = menus.findIndex((m) => m.id === openId)
-    openId = menus[(i + dir + menus.length) % menus.length]?.id ?? ''
+    openId = menus[(i + (lang === 'ar' ? -dir : dir) + menus.length) % menus.length]?.id ?? ''
   }
   // Only a connected server is watched, so a reconnect starts a fresh
-  // collector and the numbers disappear while the server is unreachable.
-  const watchedId = $derived(servers.active?.state === 'connected' ? servers.active.id : '')
+  // collector and the server's numbers disappear while it is unreachable.
+  const serverId = $derived(
+    servers.active?.state === 'connected' &&
+      servers.active.protocol !== 'sftp' &&
+      servers.active.protocol !== 'rdp'
+      ? servers.active.id
+      : '',
+  )
+  // Until then the bar shows the computer Davish runs on, said so beside
+  // the numbers (ADR 0037).
+  const local = $derived(!serverId)
+  const watchedId = $derived(serverId || LOCAL_ID)
   const m = $derived(watchedId ? metrics.latest(watchedId) : undefined)
-  const memPct = $derived(m && m.memTotal > 0 ? (m.memUsed / m.memTotal) * 100 : 0)
+  const hist = $derived(watchedId ? metrics.history(watchedId) : [])
+  const views = $derived(m ? statViews(settings.menubarStats, m, settings.menubarOrder) : [])
+  const mascots = $derived(settings.menubarMascots)
 
   $effect(() => {
     const timer = setInterval(() => (now = new Date()), 1000)
@@ -35,9 +54,24 @@
   $effect(() => {
     if (watchedId) return metrics.watch(watchedId)
   })
+
+  // As on a title bar: double-clicking the empty part maximizes or restores.
+  function onDoubleClick(e: MouseEvent) {
+    const drag = getComputedStyle(e.target as Element).getPropertyValue('--wails-draggable')
+    if (drag.trim() === 'drag') toggleMaximizeWindow()
+  }
 </script>
 
-<header class="menubar glass" class:native-lights={hasNativeTrafficLights}>
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<header
+  class="menubar glass"
+  class:native-lights={hasNativeTrafficLights}
+  ondblclick={onDoubleClick}
+>
+  {#if servers.active?.tag && servers.active.color}
+    <!-- A thin line in the server's color, so the environment shows with any window open. -->
+    <span class="env" style:background={servers.active.color} aria-hidden="true"></span>
+  {/if}
   <nav class="left" aria-label={t.menubar.label}>
     <SystemMenu />
     <ServerPicker />
@@ -55,35 +89,40 @@
 
   <div class="right">
     {#if m}
-      <span class="stat {level(m.cpu, 85, 95)}">
-        <span class="label">{t.menubar.cpu}</span>
-        <span class="bar"><span style:width="{m.cpu}%"></span></span>
-        <span>{Math.round(m.cpu)}%</span>
-      </span>
-      <span class="stat {level(memPct, 90, 95)}">
-        <span class="label">{t.menubar.ram}</span>
-        <span>{formatGB(m.memUsed)} / {formatGB(m.memTotal)} GB</span>
-      </span>
-      <span class="stat {level(m.diskPct, 85, 95)}">
-        <span class="label">{t.menubar.disk}</span>
-        <span>{m.diskPct}%</span>
-      </span>
-      <span class="stat net" aria-label={t.menubar.network}>
-        <Icon name="network" size={13} strokeWidth={2.2} />
-        <span>{formatRate(m.rxBps)}</span>
-      </span>
+      <div class="stats">
+        {#if local}
+          <span class="local" title={t.menubar.localTitle}>{t.menubar.local}</span>
+        {/if}
+        {#each views as view (view.id)}
+          <MenuStat {view} history={hist} end={m.at} mascot={mascotFor(mascots, view.id)} />
+        {/each}
+      </div>
     {/if}
     <button
       class="mbtn search"
-      aria-label={t.menubar.search(shortcut('K'))}
-      title={t.menubar.search(shortcut('K'))}
+      aria-label={t.menubar.search(bindings.label('global.spotlight'))}
+      title={t.menubar.search(bindings.label('global.spotlight'))}
       aria-expanded={ui.spotlight}
       onclick={() => ui.toggleSpotlight()}
     >
       <Icon name="search" size={15} />
     </button>
+    {#if syncDot.state}
+      <button
+        class="mbtn syncdot"
+        aria-label={t.menubar.sync[syncDot.state]}
+        title={t.menubar.sync[syncDot.state]}
+        onclick={() => {
+          ui.settingsPane = 'account'
+          openApp('settings')
+        }}
+      >
+        <span class="dot" aria-hidden="true"></span>
+      </button>
+    {/if}
     <NotificationMenu />
-    <span class="clock">{formatClock(now, t.menubar.weekdays)}</span>
+    <span class="clock">{formatClock(now, t.menubar)}</span>
+    {#if needsWindowControls}<WindowControls />{/if}
   </div>
 </header>
 
@@ -125,6 +164,20 @@
     background: var(--glass-bg);
     -webkit-backdrop-filter: var(--glass-blur);
     backdrop-filter: var(--glass-blur);
+    /* App.svelte flips this after a wallpaper change: WebKit keeps a stale blur otherwise. */
+    opacity: var(--backdrop-nudge, 1);
+  }
+
+  /* Drawn over the bottom border and just below it, never inside the bar:
+     3px inside it covered the names under the readings. */
+  .env {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -2px;
+    height: 2px;
+    opacity: 0.8;
+    pointer-events: none;
   }
 
   /* Room for the macOS close/minimize/zoom buttons drawn by the OS. */
@@ -139,12 +192,40 @@
   }
 
   .left {
+    flex-shrink: 0;
     gap: 2px;
   }
 
   .right {
+    flex: 1;
+    min-width: 0;
+    align-self: stretch;
+    justify-content: flex-end;
     gap: 16px;
+    margin-inline-start: 16px;
     font-variant-numeric: tabular-nums;
+  }
+
+  /*
+   * Stats that do not fit wrap onto a second line, which the height hides, so
+   * the last ones go first on any font, language or server name.
+   */
+  .stats {
+    flex: 1;
+    min-width: 0;
+    height: var(--menubar-h);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    column-gap: 6px;
+    overflow: hidden;
+  }
+
+  .local {
+    align-self: center;
+    white-space: nowrap;
+    font-size: var(--text-xs);
+    color: var(--fg-label);
   }
 
   /* Custom properties inherit, so reset it for everything inside the bar,
@@ -153,7 +234,24 @@
     --wails-draggable: no-drag;
   }
 
+  /* Except what only shows text: the stats and the clock fill most of the
+     bar, and are where the window is grabbed to move it. */
+  .right,
+  .stats,
+  .clock {
+    --wails-draggable: drag;
+  }
+
+  /* One color only: something about sync needs a look. */
+  .syncdot .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--warn);
+  }
+
   .menubar :global(.mbtn) {
+    white-space: nowrap;
     background: transparent;
     border: 0;
     padding: 2px 9px;
@@ -169,50 +267,9 @@
     background: var(--glass-highlight);
   }
 
-  .stat {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .stat.net {
-    gap: 4px;
-  }
-
-  .label {
-    font-size: var(--text-xs);
-    color: var(--fg-label);
-  }
-
-  .bar {
-    width: 34px;
-    height: 6px;
-    border-radius: 3px;
-    background: var(--fill-track);
-    overflow: hidden;
-  }
-
-  .bar span {
-    display: block;
-    height: 100%;
-    background: var(--fg);
-    transition: width var(--dur-slow) var(--ease-out);
-  }
-
-  .warn {
-    color: var(--warn);
-  }
-  .warn .bar span {
-    background: var(--warn);
-  }
-  .danger {
-    color: var(--danger);
-  }
-  .danger .bar span {
-    background: var(--danger);
-  }
-
   .clock {
+    flex-shrink: 0;
     font-weight: 500;
+    white-space: nowrap;
   }
 </style>

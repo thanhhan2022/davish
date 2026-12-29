@@ -69,11 +69,16 @@ func (s *Service) Processes(ctx context.Context, serverID, sortBy string) (Proce
 	if sortBy != SortCPU && sortBy != SortMem {
 		return ProcessList{}, apperr.New(apperr.InvalidInput, "unknown sort key")
 	}
+	os := s.clients.WaitPlatform(ctx, serverID)
 	client, err := s.clients.Client(serverID)
 	if err != nil {
 		return ProcessList{}, err
 	}
-	sections, err := runScript(ctx, client, procsScript)
+	tg, ok := targetFor(os)
+	if !ok {
+		return ProcessList{}, apperr.New(apperr.PlatformUnsupported, "processes are not available for this OS")
+	}
+	sections, err := runScript(ctx, client, tg, tg.procs)
 	if err != nil {
 		return ProcessList{}, apperr.Wrap(apperr.Internal, "could not read processes", err)
 	}
@@ -115,6 +120,22 @@ func (p procSnapshot) sample() procSample {
 
 // top fills in CPU and memory shares and keeps the n highest by sortBy.
 func (p procSnapshot) top(prev procSample, sortBy string, n int) ProcessList {
+	out := p.rows(prev)
+	slices.SortFunc(out, func(a, b Process) int {
+		var c int
+		if sortBy == SortMem {
+			c = cmp.Compare(b.Mem, a.Mem)
+		} else {
+			c = cmp.Compare(b.CPU, a.CPU)
+		}
+		return cmp.Or(c, cmp.Compare(a.PID, b.PID))
+	})
+	return ProcessList{Total: len(out), Procs: out[:min(n, len(out))]}
+}
+
+// rows is every process with its age, CPU load since prev (or over its
+// life, on a first call) and share of memory, in /proc order.
+func (p procSnapshot) rows(prev procSample) []Process {
 	dt := p.uptime - prev.uptime
 	out := make([]Process, 0, len(p.procs))
 	for _, ps := range p.procs {
@@ -131,16 +152,7 @@ func (p procSnapshot) top(prev procSample, sortBy string, n int) ProcessList {
 		}
 		out = append(out, pr)
 	}
-	slices.SortFunc(out, func(a, b Process) int {
-		var c int
-		if sortBy == SortMem {
-			c = cmp.Compare(b.Mem, a.Mem)
-		} else {
-			c = cmp.Compare(b.CPU, a.CPU)
-		}
-		return cmp.Or(c, cmp.Compare(a.PID, b.PID))
-	})
-	return ProcessList{Total: len(out), Procs: out[:min(n, len(out))]}
+	return out
 }
 
 func parseProcs(s map[string][]string) (procSnapshot, error) {

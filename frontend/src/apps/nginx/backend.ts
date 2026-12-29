@@ -1,5 +1,12 @@
 // The nginx calls, or demo data in the plain browser preview.
 import {
+  apacheList,
+  caddyList,
+  liteSpeedList,
+  nginxContainerFile,
+  nginxContainerList,
+  nginxContainerReload,
+  nginxContainerTest,
   nginxCreate,
   nginxEdit,
   nginxList,
@@ -15,15 +22,31 @@ import {
   nginxSiteOptions,
   nginxTest,
   nginxToggle,
+  webPlanToggle,
+  webReload,
+  webReloadCommand,
+  webTest,
+  webToggle,
   type CreatePlan,
   type EditPlan,
   type NewSite,
   type RemovePlan,
   type SiteEdit,
   type TogglePlan,
+  type ManagedKind,
+  type WebKind,
+  webKinds,
 } from '../../lib/api/nginx'
+import { nginxRenewStatus, type Renew } from '../../lib/api/renew'
 import { hasRuntime } from '../../lib/api/runtime'
 import {
+  mockApacheList,
+  mockCaddyList,
+  mockLiteSpeedList,
+  mockContainerFile,
+  mockContainerList,
+  mockContainerReload,
+  mockContainerTest,
   mockCreate,
   mockEdit,
   mockList,
@@ -43,11 +66,20 @@ import {
 export const backend = hasRuntime
   ? {
       list: nginxList,
+      kinds: webKinds,
+      apacheList,
+      caddyList,
+      liteSpeedList,
       planToggle: nginxPlanToggle,
       toggle: nginxToggle,
       test: nginxTest,
       reloadCommand: nginxReloadCommand,
       reload: nginxReload,
+      webPlanToggle,
+      webToggle,
+      webTest,
+      webReloadCommand,
+      webReload,
       planRemove: nginxPlanRemove,
       remove: nginxRemove,
       siteOptions: nginxSiteOptions,
@@ -55,17 +87,44 @@ export const backend = hasRuntime
       planCreate: nginxPlanCreate,
       create: nginxCreate,
       planSSL: nginxPlanSSL,
+      renewStatus: nginxRenewStatus,
       planEdit: nginxPlanEdit,
       edit: nginxEdit,
+      containerList: nginxContainerList,
+      containerFile: nginxContainerFile,
+      containerTest: nginxContainerTest,
+      containerReload: nginxContainerReload,
     }
   : {
       list: (_serverID: string) => mockList(),
+      kinds: (_serverID: string) =>
+        Promise.resolve(['nginx', 'apache', 'caddy', 'litespeed'] as WebKind[]),
+      apacheList: (_serverID: string) => mockApacheList(),
+      caddyList: (_serverID: string) => mockCaddyList(),
+      liteSpeedList: (_serverID: string) => mockLiteSpeedList(),
       planToggle: (_serverID: string, name: string, enable: boolean) =>
         mockPlanToggle(name, enable),
       toggle: (_serverID: string, plan: TogglePlan) => mockToggle(plan),
       test: (_serverID: string) => mockTest(),
       reloadCommand: () => Promise.resolve('nginx -t && systemctl reload nginx'),
       reload: (_serverID: string) => mockReload(),
+      webPlanToggle: (_serverID: string, kind: ManagedKind, name: string, enable: boolean) =>
+        mockPlanToggle(name, enable).then((p) => ({
+          ...p,
+          command: p.command.replaceAll(
+            '/etc/nginx/',
+            kind === 'apache' ? '/etc/apache2/' : '/etc/caddy/',
+          ),
+        })),
+      webToggle: (_serverID: string, _kind: ManagedKind, plan: TogglePlan) => mockToggle(plan),
+      webTest: (_serverID: string, _kind: ManagedKind) => mockTest(),
+      webReloadCommand: (_serverID: string, kind: ManagedKind) =>
+        Promise.resolve(
+          kind === 'apache'
+            ? 'apache2ctl -t && systemctl reload apache2'
+            : 'caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && systemctl reload caddy',
+        ),
+      webReload: (_serverID: string, _kind: ManagedKind, _command: string) => mockReload(),
       planRemove: (_serverID: string, path: string, withCerts: boolean) =>
         mockPlanRemove(path, withCerts),
       remove: (_serverID: string, plan: RemovePlan) => mockRemove(plan),
@@ -74,8 +133,21 @@ export const backend = hasRuntime
       planCreate: (_serverID: string, site: NewSite, config: string) =>
         mockPlanCreate(site, config),
       create: (_serverID: string, _site: NewSite, plan: CreatePlan) => mockCreate(plan),
+      renewStatus: (_serverID: string): Promise<Renew> =>
+        Promise.resolve({
+          certbot: true,
+          state: 'timer',
+          timer: 'certbot.timer',
+          next: 'Fri 2026-12-18 21:43:07 UTC',
+          dryRun: 'sudo certbot renew --dry-run',
+        }),
       planSSL: (_serverID: string, names: string[], redirect: boolean) =>
         mockPlanSSL(names, redirect),
       planEdit: (_serverID: string, path: string, edit: SiteEdit) => mockPlanEdit(path, edit),
       edit: (_serverID: string, _edit: SiteEdit, plan: EditPlan) => mockEdit(plan),
+      containerList: (_serverID: string, name: string) => mockContainerList(name),
+      containerFile: (_serverID: string, _name: string, path: string) => mockContainerFile(path),
+      containerTest: (_serverID: string, _name: string) => mockContainerTest(),
+      containerReload: (_serverID: string, _container: string, command: string) =>
+        mockContainerReload(command),
     }

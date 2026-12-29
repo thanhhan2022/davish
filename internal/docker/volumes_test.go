@@ -1,6 +1,11 @@
 package docker
 
-import "testing"
+import (
+	"errors"
+	"testing"
+
+	"davish/internal/apperr"
+)
 
 func TestParseVolumes(t *testing.T) {
 	out := `{"Images":[],"Volumes":[{"Driver":"local","Labels":"com.docker.compose.project=shop,x=y","Links":"1","Mountpoint":"/v/db","Name":"shop_db","Size":"438.6MB"},{"Driver":"local","Labels":"","Links":"0","Mountpoint":"/v/a","Name":"0a1b5a07404e73f21101ddc3cdadd630d36cc80f04883250ec280fa0a0a0a0a0","Size":"227.4kB"},{"Driver":"nfs","Labels":"","Links":"0","Name":"remote","Size":"N/A"}]}
@@ -22,15 +27,24 @@ func TestParseVolumes(t *testing.T) {
 	}
 }
 
+func TestParseVolumesOldDocker(t *testing.T) {
+	out := "json\n" + volSep + "\n"
+	_, err := parseVolumes([]byte(out))
+	var ae *apperr.Error
+	if !errors.As(err, &ae) || ae.Code != apperr.CmdTooOld {
+		t.Errorf("old docker: %v", err)
+	}
+}
+
 func TestPlanVolumeAndRemoveContainer(t *testing.T) {
-	p, err := PlanVolume("shop_db")
+	p, err := planVolume(RuntimeDocker, "shop_db")
 	if err != nil || p.Command != "docker volume rm shop_db" {
 		t.Fatalf("%+v %v", p, err)
 	}
-	if _, err := PlanVolume("a;b"); err == nil {
+	if _, err := planVolume(RuntimeDocker, "a;b"); err == nil {
 		t.Error("bad name accepted")
 	}
-	rm, err := PlanAction("web", ActionRemove)
+	rm, err := planAction(RuntimeDocker, "web", ActionRemove)
 	if err != nil || rm.Command != "docker rm web" || !rm.Confirm {
 		t.Fatalf("%+v %v", rm, err)
 	}
@@ -38,7 +52,7 @@ func TestPlanVolumeAndRemoveContainer(t *testing.T) {
 
 func TestComposeLabels(t *testing.T) {
 	out := `{"ID":"1","Names":"shop-web-1","Labels":"com.docker.compose.project=shop,com.docker.compose.service=web","State":"running","RunningFor":"6 days ago"}` + "\n"
-	cs, err := parsePS([]byte(out))
+	cs, err := parsePS([]byte(out), testNow)
 	if err != nil || cs[0].Project != "shop" || cs[0].Service != "web" || cs[0].RunningFor != "6 days ago" {
 		t.Fatalf("%+v %v", cs, err)
 	}

@@ -1,6 +1,9 @@
 <script lang="ts">
+  import { tick } from 'svelte'
+
+  import { bindings } from '../keys/bindings.svelte'
   import Icon from '../ui/Icon.svelte'
-  import { comboLabel, type Menu, type MenuItem } from './menus.svelte'
+  import type { Menu, MenuItem } from './menus.svelte'
   import Popover from './Popover.svelte'
 
   interface Props {
@@ -16,6 +19,7 @@
 
   let { menu, open, onopen, onhover, onclose, onstep }: Props = $props()
 
+  let anchor: HTMLDivElement
   let active = $state(-1)
   const items = $derived(menu.items)
 
@@ -29,13 +33,17 @@
     it.run()
   }
 
-  function move(dir: 1 | -1) {
+  async function move(dir: 1 | -1) {
     const n = items.length
     for (let i = 1; i <= n; i++) {
       const j = ((((active < 0 && dir < 0 ? 0 : active) + dir * i) % n) + n) % n
       const it = items[j]
       if (it && !it.disabled) {
         active = j
+        await tick()
+        anchor
+          .querySelector('.item.active')
+          ?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
         return
       }
     }
@@ -63,7 +71,7 @@
 
 <svelte:window onkeydowncapture={onKeyDown} />
 
-<div class="anchor">
+<div class="anchor" bind:this={anchor}>
   <button
     class="mbtn"
     class:bold={menu.bold}
@@ -80,6 +88,7 @@
       {#if it === null}
         <div class="divider"></div>
       {:else}
+        {@const key = it.command ? bindings.label(it.command) : ''}
         <button
           role="menuitem"
           class="item"
@@ -92,7 +101,7 @@
             {#if it.checked}<Icon name="check" size={12} strokeWidth={2.6} />{/if}
           </span>
           <span class="text">{it.label}</span>
-          {#if it.combo}<span class="key">{comboLabel(it.combo)}</span>{/if}
+          {#if key}<span class="key" dir="ltr">{key}</span>{/if}
         </button>
       {/if}
     {/each}
@@ -121,7 +130,7 @@
     border: 0;
     border-radius: var(--item-radius);
     background: transparent;
-    text-align: left;
+    text-align: start;
     white-space: nowrap;
   }
 

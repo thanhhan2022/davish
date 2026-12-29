@@ -1,6 +1,6 @@
 // Demo directory tree for running the frontend outside Wails (vite dev,
 // previews), shaped like the real file bindings.
-import type { Entry } from '../../lib/api/files'
+import type { Entry, FolderSizes } from '../../lib/api/files'
 import { t } from '../../lib/i18n'
 import { joinPath } from './listing'
 
@@ -20,7 +20,25 @@ const tree: Record<string, Record<string, Node>> = {
     ]),
   ),
   '/home': { dangth: d(2) },
-  '/home/dangth': { projects: d(2), '.bashrc': f(3800, 87), '.profile': f(807, 87) },
+  '/home/dangth': {
+    projects: d(2),
+    media: d(0),
+    'deploy.sh': f(1240, 1),
+    '.bashrc': f(3800, 87),
+    '.profile': f(807, 87),
+  },
+  '/home/dangth/media': {
+    'lake.jpg': f(486_217, 0),
+    'lake-drone.mp4': f(39_278_152, 0),
+  },
+  '/home/dangth/projects': { shop: d(0) },
+  '/home/dangth/projects/shop': {
+    src: d(0),
+    'docker-compose.yml': f(1_024, 3),
+    'package.json': f(1_312, 3),
+    'README.md': f(2_210, 9),
+  },
+  '/home/dangth/projects/shop/src': { 'app.ts': f(4_820, 0), 'db.ts': f(2_115, 2) },
   '/etc': { nginx: d(7), systemd: d(15), hosts: f(221, 87), fstab: f(657, 87) },
   '/etc/nginx': {
     'conf.d': d(15),
@@ -57,6 +75,24 @@ export function mockList(dir: string): Entry[] {
     uid: 0,
     gid: 0,
   }))
+}
+
+/** Adds to the demo tree, as creating on a server does. */
+export function mockCreate(dir: string, name: string, folder: boolean) {
+  const here = tree[dir]
+  if (!here) return
+  here[name] = folder ? d(0) : f(0, 0)
+  if (folder) tree[joinPath(dir, name)] = {}
+}
+
+const written: Record<string, string> = {}
+
+/** Adds a file with its content to the demo tree, as an export to the server does. */
+export function mockWrite(path: string, text: string) {
+  const at = path.lastIndexOf('/')
+  const here = tree[path.slice(0, at) || '/']
+  if (here) here[path.slice(at + 1)] = f(text.length, 0)
+  written[path] = text
 }
 
 export function mockIsDir(path: string): boolean {
@@ -105,7 +141,41 @@ fi
 
 /** File content for the browser preview; real files come over SFTP. */
 export function mockRead(path: string): string {
+  const w = written[path]
+  if (w !== undefined) return w
   if (path.endsWith('nginx.conf')) return NGINX_CONF
   if (path.endsWith('.bashrc')) return BASHRC
   return `# ${path}\n# ${t.demo.fileBody}\n`
+}
+
+/** Every path under dir in the demo tree, depth first. */
+export function mockWalk(dir: string): { path: string; dir: boolean }[] {
+  const out: { path: string; dir: boolean }[] = []
+  for (const [name, n] of Object.entries(tree[dir] ?? {})) {
+    const path = joinPath(dir, name)
+    out.push({ path, dir: n.dir })
+    if (n.dir) out.push(...mockWalk(path))
+  }
+  return out
+}
+
+/** Demo sizes that show every kind of row: a locked folder, one read only in part. */
+export async function mockFolderSizes(dir: string): Promise<FolderSizes> {
+  await new Promise((r) => setTimeout(r, 600))
+  const total = (path: string): number =>
+    Object.entries(tree[path] ?? {}).reduce(
+      (sum, [name, n]) => sum + (n.dir ? total(joinPath(path, name)) : n.size),
+      0,
+    )
+  const all = Object.entries(tree[dir] ?? {})
+    .filter(([, n]) => n.dir)
+    .map(([name]) => joinPath(dir, name))
+  const refused = (path: string): boolean => path === '/opt/lightrag'
+  return {
+    folders: all
+      .filter((path) => !refused(path))
+      .map((path) => ({ path, size: total(path), atLeast: path === '/etc/nginx' })),
+    locked: all.filter(refused),
+    partial: false,
+  }
 }

@@ -2,7 +2,10 @@
 # and inner, reachable only from inside the compose network (through A),
 # for ProxyJump. Bound to localhost; test only.
 x-sshd: &sshd
-  build: .
+  build:
+    context: .
+    args:
+      UBUNTU_MIRROR: ${UBUNTU_MIRROR:-}
   # systemd as PID 1 needs the host's cgroup tree and a writable /run;
   # dockerd inside needs privileged mode.
   privileged: true
@@ -32,3 +35,14 @@ services:
   # No published port: the only way in is a jump through sshd.
   sshd-inner:
     <<: *sshd
+  # ForceCommand internal-sftp. Not the full image: it only has to refuse a shell.
+  sshd-sftp:
+    build:
+      context: .
+      dockerfile: sftp-only/Dockerfile
+    ports:
+      - "127.0.0.1:2224:22"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/22"]
+      interval: 2s
+      retries: 15

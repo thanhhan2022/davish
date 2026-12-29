@@ -56,10 +56,10 @@
     error = ''
     try {
       if (mode === 'pull') {
-        command = await backend.pullCommand(spec.image)
+        command = await backend.pullCommand(serverID, spec.image)
         plan = null
       } else {
-        plan = await backend.planRun(spec)
+        plan = await backend.planRun(serverID, spec)
         command = plan.command
       }
       step = 'preview'
@@ -292,6 +292,7 @@
     font-size: var(--text-sm);
     white-space: pre-wrap;
     word-break: break-all;
+    -webkit-user-select: text;
     user-select: text;
   }
 

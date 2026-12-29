@@ -6,6 +6,9 @@
   import { setWindowContext } from './context'
   import { type Edge, type Rect, resizeRect, snapZone, zoneRect } from './geometry'
   import { genieFrame } from './genie'
+  import { servers } from '../stores/servers.svelte'
+  import { settings } from '../stores/settings.svelte'
+  import { pageVisible } from './pageVisible.svelte'
   import { type WindowState, wm } from './windowManager.svelte'
 
   interface Props {
@@ -18,6 +21,12 @@
   let { win, focused, theme, children }: Props = $props()
 
   const frame = $derived(wm.frame(win))
+  // On whole device pixels: a window at x = 230.5 draws its text and icons
+  // between pixels, which looks soft.
+  const px = (v: number) => Math.round(v * devicePixelRatio) / devicePixelRatio
+  // A drag is the only time the window needs its own layer; keeping one all
+  // the time lets WebKit reuse a raster made mid-animation, blurring icons.
+  let moving = $state(false)
   const edges: Edge[] = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']
   /** Pointer travel before a title-bar press counts as a drag. */
   const DRAG_SLOP = 3
@@ -40,6 +49,22 @@
     if (!el || !tile || duration === 0) return
     const box = { x: frame.x, y: frame.y, width: frame.w, height: frame.h }
     const target = tile.getBoundingClientRect()
+    if (tile.closest('[data-pos]')?.getAttribute('data-pos') !== 'bottom') {
+      // The funnel pours downward only: toward a Dock on another edge the
+      // window shrinks into its tile instead.
+      const dx = target.x + target.width / 2 - (box.x + box.width / 2)
+      const dy = target.y + target.height / 2 - (box.y + box.height / 2)
+      const small = Math.max(target.width / box.width, 0.05)
+      const frames = [
+        { transform: 'none', opacity: 1 },
+        { transform: `translate(${dx}px, ${dy}px) scale(${small})`, opacity: 0 },
+      ]
+      el.animate(minimizing ? frames : frames.reverse(), {
+        duration,
+        easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
+      })
+      return
+    }
     const steps = 24
     const keyframes = Array.from({ length: steps + 1 }, (_, i) => {
       const f = genieFrame(box, target, minimizing ? i / steps : 1 - i / steps)
@@ -91,6 +116,9 @@
     let start: Rect = win.rect
     let dragging = false
     let zone: ReturnType<typeof snapZone> = null
+    // Where the window would be now; in outline mode it is only put there on release.
+    let rect: Rect = win.rect
+    const mode = settings.windowDrag
 
     track(
       e,
@@ -100,25 +128,41 @@
         if (!dragging) {
           if (Math.hypot(dx, dy) < DRAG_SLOP) return
           dragging = true
+          moving = mode !== 'outline'
+          wm.dragLite = mode === 'simple'
           start = wm.unsnapForDrag(win.id, ev.clientX) ?? win.rect
           origin = { x: ev.clientX, y: ev.clientY }
+          rect = start
+          if (mode === 'outline') wm.dragOutline = start
           return
         }
-        wm.setRect(win.id, { ...start, x: start.x + dx, y: start.y + dy })
+        rect = { ...start, x: start.x + dx, y: start.y + dy }
+        if (mode === 'outline') wm.dragOutline = rect
+        else wm.setRect(win.id, rect)
         zone = snapZone(ev.clientX, ev.clientY, wm.area)
         wm.snapPreview = zone ? zoneRect(zone, wm.area) : null
       },
       () => {
         wm.snapPreview = null
+        moving = false
+        wm.dragLite = false
+        const outlined = wm.dragOutline !== null
+        wm.dragOutline = null
         if (!dragging) return
         if (zone) wm.snap(win.id, zone)
-        else wm.commit(win.id)
+        else {
+          if (outlined) wm.setRect(win.id, rect)
+          wm.commit(win.id)
+        }
       },
     )
   }
 
   function startResize(e: PointerEvent, edge: Edge) {
     if (e.button !== 0) return
+    // Without this a fast drag starts a text selection in the content the
+    // pointer crosses before the capture holds it.
+    e.preventDefault()
     e.stopPropagation()
     wm.focus(win.id)
     wm.unsnapInPlace(win.id)
@@ -142,6 +186,9 @@
     get theme() {
       return theme
     },
+    get showing() {
+      return !win.minimized && win.serverID === servers.activeId && pageVisible.visible
+    },
     startDrag,
     toggleMaximize(e: MouseEvent) {
       if (!isControl(e.target)) wm.toggleMaximize(win.id)
@@ -155,9 +202,11 @@
   class:minimized={win.minimized}
   class:snapped={win.snap !== null}
   class:animating={win.animating}
+  class:moving
   aria-label={t.window.label(win.title)}
   aria-hidden={win.minimized}
-  style:translate="{frame.x}px {frame.y}px"
+  data-window={win.id}
+  style:translate="{px(frame.x)}px {px(frame.y)}px"
   style:width="{frame.w}px"
   style:height="{frame.h}px"
   style:z-index={win.z}
@@ -187,13 +236,19 @@
     flex-direction: column;
     border-radius: var(--window-radius);
     overflow: hidden;
+    /* Apps lay out by their window's width, not the screen's: a snapped window is narrow on any screen. */
+    container: window / inline-size;
     transform-origin: center;
-    will-change: translate, transform;
     transition:
       opacity var(--dur) var(--ease-out),
       transform var(--dur-slow) var(--ease-out),
       box-shadow var(--dur) var(--ease-out),
       visibility 0s;
+  }
+
+  .window.animating,
+  .window.moving {
+    will-change: translate, transform;
   }
 
   /* Snap and maximize glide to the new frame; drags and resizes stay instant. */

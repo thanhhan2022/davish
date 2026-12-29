@@ -11,7 +11,7 @@ import (
 )
 
 // Operations on packages. All of them need root, so they are typed into a
-// terminal for the user to run (docs/SECURITY.md), never run by Davish.
+// terminal for the user to run (.claude/docs/SECURITY.md), never run by Davish.
 const (
 	OpInstall         = "install"
 	OpRemove          = "remove"
@@ -24,11 +24,23 @@ const (
 // packageName starts with a letter or digit, so it is never an option.
 var packageName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+._:@~-]{0,127}$`)
 
-// PlanAction is the sudo command for op on the named packages with manager.
+// sudoFor writes a command line through sudo, or bare when the login is already
+// root: a minimal image may not even have sudo installed.
+func sudoFor(root bool) func(args ...string) string {
+	return func(args ...string) string {
+		if root {
+			return shellx.Cmd(args[0], args[1:]...).String()
+		}
+		return shellx.Cmd("sudo", args...).String()
+	}
+}
+
+// PlanAction is the command for op on the named packages with manager, through
+// sudo unless root says the login is already root.
 // Install, remove and upgrade need names; the others take none, except
 // upgrade-security on apt and apk, which have no such switch and upgrade
 // the names given.
-func PlanAction(manager, op string, names []string) (string, error) {
+func PlanAction(manager, op string, names []string, root bool) (string, error) {
 	for _, n := range names {
 		if !packageName.MatchString(n) {
 			return "", apperr.New(apperr.InvalidInput, "not a package name")
@@ -39,7 +51,7 @@ func PlanAction(manager, op string, names []string) (string, error) {
 	if needsNames != (len(names) > 0) {
 		return "", apperr.New(apperr.InvalidInput, "wrong packages for this action")
 	}
-	sudo := func(args ...string) string { return shellx.Cmd("sudo", args...).String() }
+	sudo := sudoFor(root)
 	with := func(args ...string) []string { return append(args, names...) }
 
 	switch manager {
@@ -52,7 +64,12 @@ func PlanAction(manager, op string, names []string) (string, error) {
 		case OpUpgrade, OpUpgradeSecurity:
 			return sudo(with("apt-get", "install", "--only-upgrade")...), nil
 		case OpUpgradeAll:
-			return sudo("apt-get", "update") + " && " + sudo("apt-get", "upgrade"), nil
+			// Without --with-new-pkgs, apt says "kept back" for anything that
+			// arrives as a new package — a kernel, most visibly — and "Update
+			// all" reports success while leaving it behind. It still will not
+			// remove anything: that is dist-upgrade's business, and not a
+			// button that promises to be safe.
+			return sudo("apt-get", "update") + " && " + sudo("apt-get", "upgrade", "--with-new-pkgs"), nil
 		case OpRefresh:
 			return sudo("apt-get", "update"), nil
 		}
@@ -84,6 +101,29 @@ func PlanAction(manager, op string, names []string) (string, error) {
 		case OpRefresh:
 			return sudo("apk", "update"), nil
 		}
+	case Zypper, ZypperDup:
+		switch op {
+		case OpInstall:
+			return sudo(with("zypper", "install")...), nil
+		case OpRemove:
+			return sudo(with("zypper", "remove")...), nil
+		case OpUpgrade:
+			return sudo(with("zypper", "update")...), nil
+		case OpUpgradeAll:
+			if manager == ZypperDup {
+				return sudo("zypper", "refresh") + " && " + sudo("zypper", "dist-upgrade"), nil
+			}
+			return sudo("zypper", "refresh") + " && " + sudo("zypper", "update"), nil
+		case OpUpgradeSecurity:
+			// A rolling openSUSE ships no patches: its fixes come with
+			// the next snapshot, through dist-upgrade.
+			if manager == ZypperDup {
+				break
+			}
+			return sudo("zypper", "patch", "--category", "security"), nil
+		case OpRefresh:
+			return sudo("zypper", "refresh"), nil
+		}
 	}
 	return "", apperr.New(apperr.InvalidInput, "unknown package manager or action")
 }
@@ -101,34 +141,60 @@ type Alert struct {
 // AlertSecurityUpdates is the kind of the alert.
 const AlertSecurityUpdates = "security-updates"
 
-// CheckSecurity reads the updates and notifies when security fixes are
-// pending, once per count per app run. It is quiet on a server without a
-// known package manager.
-func (s *Service) CheckSecurity(ctx context.Context, serverID string) error {
-	inv, err := s.Inventory(ctx, serverID)
-	var ae *apperr.Error
-	if errors.As(err, &ae) && ae.Code == apperr.CmdMissing {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
+// Clear is the notify:clear payload: the id of the notification to dismiss.
+type Clear struct {
+	ID string `json:"id"`
+}
+
+func securityAlertID(serverID string) string {
+	return serverID + ":security-updates"
+}
+
+// notifySecurity counts the security fixes in inv and tells the frontend
+// when that count changed. Inventory calls it, so a refresh in Packages
+// and the start-up check share one path.
+func (s *Service) notifySecurity(serverID string, inv Inventory) {
 	n := 0
 	for _, u := range inv.Updates {
 		if u.Security {
 			n++
 		}
 	}
+	id := securityAlertID(serverID)
 	s.mu.Lock()
-	same := s.notified[serverID] == n
-	s.notified[serverID] = n
+	prev := s.notified[serverID]
+	if n == prev {
+		s.mu.Unlock()
+		return
+	}
+	if n == 0 {
+		delete(s.notified, serverID)
+	} else {
+		s.notified[serverID] = n
+	}
 	s.mu.Unlock()
-	if n == 0 || same {
-		return nil
+	if s.emit == nil {
+		return
+	}
+	if n == 0 {
+		s.emit.Emit(events.NotifyClear, Clear{ID: id})
+		return
 	}
 	s.emit.Emit(events.NotifyNew, Alert{
-		ID: serverID + ":security-updates", Level: "warn", ServerID: serverID,
+		ID: id, Level: "warn", ServerID: serverID,
 		Kind: AlertSecurityUpdates, Value: float64(n),
 	})
-	return nil
+}
+
+// CheckSecurity reads the updates and notifies when security fixes are
+// pending. Inventory does the counting, so a later refresh updates or
+// clears the same alert. It is quiet on a server without a known package
+// manager.
+func (s *Service) CheckSecurity(ctx context.Context, serverID string) error {
+	_, err := s.Inventory(ctx, serverID)
+	var ae *apperr.Error
+	if errors.As(err, &ae) && ae.Code == apperr.CmdMissing {
+		return nil
+	}
+	return err
 }

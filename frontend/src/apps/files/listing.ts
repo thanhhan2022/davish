@@ -19,17 +19,27 @@ const byName = (a: Entry, b: Entry) =>
 
 /**
  * Folders first, like most server file managers, then by key. Ties fall back
- * to the name, A to Z, so the order is stable. Folders have no size, so a
- * size order keeps them A to Z too.
+ * to the name, A to Z, so the order is stable. A size order sorts folders by
+ * folderBytes; those without a known size follow, A to Z either way.
  */
-export function sortEntries(entries: readonly Entry[], order: SortOrder): Entry[] {
+export function sortEntries(
+  entries: readonly Entry[],
+  order: SortOrder,
+  folderBytes: (e: Entry) => number | null = () => null,
+): Entry[] {
   const dir = order.desc ? -1 : 1
+  const bySize = (a: Entry, b: Entry) => {
+    const x = a.dir ? folderBytes(a) : a.size
+    const y = b.dir ? folderBytes(b) : b.size
+    if (x === null || y === null) return Number(x === null) - Number(y === null)
+    return (x - y) * dir
+  }
   return [...entries].sort((a, b) => {
     if (a.dir !== b.dir) return a.dir ? -1 : 1
-    let c = 0
+    let c: number
     if (order.key === 'name') c = byName(a, b) * dir
-    else if (order.key === 'size' && !a.dir) c = (a.size - b.size) * dir
-    else if (order.key === 'modified') c = (a.modTime - b.modTime) * dir
+    else if (order.key === 'size') c = bySize(a, b)
+    else c = (a.modTime - b.modTime) * dir
     return c || byName(a, b)
   })
 }
@@ -39,6 +49,14 @@ export function nextOrder(current: SortOrder, key: SortKey): SortOrder {
   if (current.key === key) return { key, desc: !current.desc }
   // Biggest and newest are what one looks for first.
   return { key, desc: key !== 'name' }
+}
+
+/** A name starting with a dot is hidden, as in `ls`. */
+export const isHidden = (e: Entry) => e.name.startsWith('.')
+
+/** The entries to list: all of them, or without the hidden ones. */
+export function visibleEntries(entries: readonly Entry[], showHidden: boolean): readonly Entry[] {
+  return showHidden ? entries : entries.filter((e) => !isHidden(e))
 }
 
 export function filterEntries(entries: readonly Entry[], query: string): readonly Entry[] {
@@ -81,6 +99,8 @@ export function within(path: string, place: string): boolean {
 export interface DateWords {
   today: string
   yesterday: string
+  /** A day before yesterday; day and month are two digits. */
+  date: (day: string, month: string, year: number) => string
 }
 
 /** Like Finder: "Hôm nay, 14:03", "Hôm qua, 09:12", otherwise "12/10/2026". */
@@ -92,7 +112,7 @@ export function formatModTime(unix: number, now: Date, words: DateWords): string
   const days = Math.round((day(now) - day(d)) / 86_400_000)
   if (days === 0) return `${words.today}, ${time}`
   if (days === 1) return `${words.yesterday}, ${time}`
-  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`
+  return words.date(pad(d.getDate()), pad(d.getMonth() + 1), d.getFullYear())
 }
 
 export interface RowWindow {

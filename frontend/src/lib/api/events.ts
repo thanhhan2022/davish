@@ -1,23 +1,41 @@
 import { EventsOn } from '../../../wailsjs/runtime/runtime'
+import { hasRuntime } from './runtime'
+import type { FleetJob } from './fleet'
 import type { LockState } from './lock'
+import type { PullProgress } from './ollama'
 import type { Tunnel } from './ports'
-import type { ConnState } from './servers'
+import type { ConnState, Platform } from './servers'
 
 // Event names emitted by Go. Keep in sync with internal/events/events.go.
 export const Events = {
   ConnStatus: 'conn:status',
+  AccessInbox: 'access:inbox',
+  AccessLogin: 'access:login',
+  KeyxClaimed: 'keyx:claimed',
+  KeyxSecond: 'keyx:second',
+  KeyxSent: 'keyx:sent',
+  KeyxReceived: 'keyx:received',
+  KeyxEnded: 'keyx:ended',
   ConnHostKeyPrompt: 'conn:hostkey-prompt',
+  ConnLoginCheck: 'conn:login-check',
   TermData: 'term:data',
   TermExit: 'term:exit',
+  FleetJob: 'fleet:job',
   SysmonTick: 'sysmon:tick',
+  SysmonStatus: 'sysmon:status',
   LogsLine: 'logs:line',
   LogsEnd: 'logs:end',
   TransferProgress: 'transfer:progress',
   TransferDone: 'transfer:done',
   NotifyNew: 'notify:new',
+  NotifyClear: 'notify:clear',
   AuditEntry: 'audit:entry',
   LockState: 'lock:state',
   TunnelChanged: 'tunnel:changed',
+  OllamaPull: 'ollama:pull',
+  OllamaChat: 'ollama:chat',
+  DatabaseExport: 'database:export',
+  AssistantEvent: 'assistant:event',
 } as const
 
 export type EventName = (typeof Events)[keyof typeof Events]
@@ -28,6 +46,15 @@ export interface ConnStatus {
   serverID: string
   state: ConnState
   error?: { code: string; message: string }
+  /** The technical cause of error, home folder hidden, for a bug report. */
+  detail?: string
+  /** ssh-keygen -R for the dialog only; never copied into the bug report. */
+  removeCommand?: string
+  hostKeyRevoked?: boolean
+  /** Set once the server is connected. */
+  platform?: Platform
+  /** Logo key of the server's system, once known. */
+  distro?: string
 }
 
 export interface HostKeyPrompt {
@@ -35,6 +62,20 @@ export interface HostKeyPrompt {
   host: string
   keyType: string
   fingerprint: string
+}
+
+/**
+ * A sign-in the server asked for during login, with a link to finish it
+ * (Tailscale SSH in check mode, #432). The login waits until it is done.
+ */
+export interface LoginCheck {
+  serverID: string
+  /** The address that asked: a jump host's when the check comes from a hop. */
+  host: string
+  /** The server's banner, control characters removed. */
+  message: string
+  /** An https link, opened only when the user asks. */
+  url: string
 }
 
 export interface TermData {
@@ -45,6 +86,18 @@ export interface TermData {
 export interface TermExit {
   id: string
   code: number
+}
+
+/**
+ * Why a server has no readings (internal/sysmon/status.go). The first
+ * sysmon:tick that follows clears it.
+ */
+export interface SysmonStatus {
+  serverID: string
+  /** 'unsupported': no collector for this OS. 'error': it runs but nothing comes back. */
+  state: 'unsupported' | 'error'
+  os: Platform
+  message?: string
 }
 
 /** Percent for cpu, disk and GPU load; bytes for memory; bytes per second for rates. */
@@ -135,6 +188,11 @@ export interface NotifyNew {
   target?: string
 }
 
+/** The id of a notification to dismiss (internal/packages Clear). */
+export interface NotifyClear {
+  id: string
+}
+
 /** Total is 0 until a folder has been walked; bps is bytes per second. */
 export interface TransferProgress {
   jobID: string
@@ -175,6 +233,10 @@ export interface AuditEntry {
   /** -1 when it did not finish (connection lost) or is a stream that runs until stopped. */
   exit: number
   durMs: number
+  /** Run for an action that changes the server, not a read (.claude/docs/adr/0022). */
+  mutating?: boolean
+  /** Content went on stdin; it is never recorded. */
+  input?: boolean
 }
 
 function on<T>(name: EventName, handler: (payload: T) => void): Unsubscribe {
@@ -182,11 +244,55 @@ function on<T>(name: EventName, handler: (payload: T) => void): Unsubscribe {
 }
 
 export const onConnStatus = (h: (p: ConnStatus) => void) => on(Events.ConnStatus, h)
+/** Davish Access: requests or certificates arrived through the account. */
+/** Davish Access: a certificate login on a connected server (ADR 0054). */
+export interface AccessLogin {
+  server: string
+  serverName: string
+  time: string
+  user: string
+  from: string
+  keyId: string
+  serial: string
+  member: string
+}
+export const onAccessLogin = (h: (p: AccessLogin) => void) => on(Events.AccessLogin, h)
+export const onAccessInbox = (
+  h: (p: { requests: number; granted: string[]; lists: number }) => void,
+) => on(Events.AccessInbox, h)
+
+/** A key handoff (internal/keyx): what happened to the transfer id. */
+export interface KeyxEvent {
+  id: string
+  device?: string
+  key?: import('./keys').LocalKey
+  reason?: string
+}
+export function onKeyx(
+  name: 'keyx:claimed' | 'keyx:second' | 'keyx:sent' | 'keyx:received' | 'keyx:ended',
+  h: (p: KeyxEvent) => void,
+): Unsubscribe {
+  if (hasRuntime) return on(name, h)
+  // The browser preview: the sample transfer in apps/keys/keyxMock.
+  let off: Unsubscribe = () => {}
+  let gone = false
+  void import('../../apps/keys/keyxMock').then((m) => {
+    if (!gone) off = m.on(name, h)
+  })
+  return () => {
+    gone = true
+    off()
+  }
+}
 export const onHostKeyPrompt = (h: (p: HostKeyPrompt) => void) => on(Events.ConnHostKeyPrompt, h)
+export const onLoginCheck = (h: (p: LoginCheck) => void) => on(Events.ConnLoginCheck, h)
 export const onTermData = (h: (p: TermData) => void) => on(Events.TermData, h)
 export const onTermExit = (h: (p: TermExit) => void) => on(Events.TermExit, h)
+export const onFleetJob = (h: (p: FleetJob) => void) => on(Events.FleetJob, h)
 export const onSysmonTick = (h: (p: SysmonTick) => void) => on(Events.SysmonTick, h)
+export const onSysmonStatus = (h: (p: SysmonStatus) => void) => on(Events.SysmonStatus, h)
 export const onNotifyNew = (h: (p: NotifyNew) => void) => on(Events.NotifyNew, h)
+export const onNotifyClear = (h: (p: NotifyClear) => void) => on(Events.NotifyClear, h)
 export const onTransferProgress = (h: (p: TransferProgress) => void) =>
   on(Events.TransferProgress, h)
 export const onTransferDone = (h: (p: TransferDone) => void) => on(Events.TransferDone, h)
@@ -196,3 +302,44 @@ export const onAuditEntry = (h: (p: AuditEntry) => void) => on(Events.AuditEntry
 export const onLockState = (h: (p: LockState) => void) => on(Events.LockState, h)
 
 export const onTunnelChanged = (h: (p: Tunnel[]) => void) => on(Events.TunnelChanged, h)
+
+/** Rows written so far by the table export running. */
+export interface DatabaseExportProgress {
+  serverID: string
+  rows: number
+}
+
+export const onDatabaseExport = (h: (p: DatabaseExportProgress) => void) =>
+  on(Events.DatabaseExport, h)
+
+/** A piece of a chat reply; the last one has done set. */
+export interface OllamaChatEvent {
+  streamID: string
+  /** Reply text since the last event. */
+  delta: string
+  /** The model's reasoning since the last event, for models that send it apart. */
+  thinking?: string
+  done: boolean
+  canceled?: boolean
+  evalCount?: number
+  evalDurationNs?: number
+  error?: { code: string; message: string }
+}
+
+export const onOllamaPull = (h: (p: PullProgress) => void) => on(Events.OllamaPull, h)
+export const onOllamaChat = (h: (p: OllamaChatEvent) => void) => on(Events.OllamaChat, h)
+
+/** One thing the Assistant's agent did (internal/assistant/stream.go). */
+export interface AssistantEvent {
+  session: string
+  kind: 'ready' | 'text' | 'tool' | 'toolResult' | 'done' | 'error' | 'exit'
+  text?: string
+  /** The Davish tool called, without its mcp__davish__ prefix. */
+  tool?: string
+  /** Pairs a tool call with its result. */
+  id?: string
+  input?: Record<string, unknown>
+  failed?: boolean
+}
+
+export const onAssistantEvent = (h: (p: AssistantEvent) => void) => on(Events.AssistantEvent, h)

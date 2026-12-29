@@ -1,9 +1,11 @@
 <script lang="ts">
   import { toUserError } from '../../lib/api/errors'
+  import { withSudo } from '../../lib/stores/sudoPrompt.svelte'
   import type { CreatePlan, CreateResult, NewSite, SiteOptions } from '../../lib/api/nginx'
   import { t } from '../../lib/i18n'
   import Dialog from '../../lib/ui/Dialog.svelte'
   import NeedsRoot from '../../lib/ui/NeedsRoot.svelte'
+  import SuggestInput from '../../lib/ui/SuggestInput.svelte'
   import { backend } from './backend'
   import { upstreamChoices, type Choice } from './upstreams'
 
@@ -13,9 +15,13 @@
     onclose: () => void
     /** After the site is written, enabled and nginx reloaded. */
     oncreated: (name: string, path: string) => void
+    /** A running service to proxy to (host:port), from Ports or Docker. */
+    upstreamFor?: string | null
+    /** After creating, when HTTPS was asked for: its names, for certbot. */
+    onhttps?: (names: string[]) => void
   }
 
-  let { serverID, open, onclose, oncreated }: Props = $props()
+  let { serverID, open, onclose, oncreated, upstreamFor = null, onhttps }: Props = $props()
 
   type Step = 'form' | 'preview' | 'result'
   let step = $state<Step>('form')
@@ -24,6 +30,8 @@
   let root = $state('')
   let upstream = $state('127.0.0.1:3000')
   let websocket = $state(false)
+  /** Turn on HTTPS once the site is up: the SSL dialog opens next. */
+  let https = $state(true)
   let phpSocket = $state('')
   let options = $state.raw<SiteOptions | null>(null)
   let config = $state('')
@@ -39,6 +47,10 @@
     error = ''
     plan = null
     result = null
+    if (upstreamFor) {
+      type = 'proxy'
+      upstream = upstreamFor
+    }
     void upstreamChoices(serverID).then((c) => (suggestions = c))
     backend
       .siteOptions(serverID)
@@ -87,10 +99,20 @@
     busy = true
     error = ''
     try {
-      result = await backend.create(serverID, site, plan)
-      if (result.created) {
+      const p = plan
+      if (
+        !(await withSudo(
+          serverID,
+          p.sudo,
+          async () => (result = await backend.create(serverID, site, p)),
+        ))
+      )
+        return
+      if (result?.created) {
+        const asked = site.names
         oncreated(plan.name, plan.path)
         onclose()
+        if (https && onhttps) onhttps(asked)
       } else step = 'result'
     } catch (e) {
       error = toUserError(e).message
@@ -127,16 +149,12 @@
     {#if type === 'proxy'}
       <label class="field">
         <span>{t.nginx.newSite.upstream}</span>
-        <input
+        <SuggestInput
           class="input"
-          type="text"
-          list="new-site-upstreams"
           bind:value={upstream}
+          options={suggestions}
           spellcheck="false"
         />
-        <datalist id="new-site-upstreams">
-          {#each suggestions as c (c.value)}<option value={c.value}>{c.label}</option>{/each}
-        </datalist>
         <small>{t.nginx.newSite.upstreamHint}</small>
       </label>
       <label class="check">
@@ -169,6 +187,12 @@
         </label>
       {/if}
     {/if}
+    {#if onhttps}
+      <label class="check">
+        <input type="checkbox" bind:checked={https} />
+        <span>{t.nginx.newSite.https}</span>
+      </label>
+    {/if}
   {:else if step === 'preview' && plan}
     <p>{t.nginx.newSite.previewBody(plan.path)}</p>
     <textarea
@@ -189,7 +213,7 @@
       />
     {:else if result.test && !result.test.ok}
       <p class="error">{t.nginx.newSite.testFailed}</p>
-      <!-- Server output is shown as text only (docs/SECURITY.md). -->
+      <!-- Server output is shown as text only (.claude/docs/SECURITY.md). -->
       <pre class="command">{result.test.output}</pre>
     {/if}
   {/if}
@@ -301,6 +325,7 @@
     overflow: auto;
     white-space: pre-wrap;
     word-break: break-all;
+    -webkit-user-select: text;
     user-select: text;
   }
 

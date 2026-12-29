@@ -1,7 +1,7 @@
 // Package packages reads what the server's package manager has installed
 // and what it could upgrade, and plans the commands that change them.
 // Changing packages needs root, so those commands are run by the user in
-// a terminal (docs/SECURITY.md); this package only reads.
+// a terminal (.claude/docs/SECURITY.md); this package only reads.
 package packages
 
 import (
@@ -23,11 +23,28 @@ const app = "packages"
 
 // Package managers Davish knows.
 const (
-	Apt = "apt"
-	Dnf = "dnf"
-	Yum = "yum"
-	Apk = "apk"
+	Apt    = "apt"
+	Dnf    = "dnf"
+	Yum    = "yum"
+	Apk    = "apk"
+	Zypper = "zypper"
+	// ZypperDup is zypper on a rolling openSUSE (Tumbleweed, Slowroll),
+	// which is upgraded with dist-upgrade: update there skips the package
+	// renames, splits and vendor changes a snapshot brings, and can leave
+	// the system half upgraded (#324). It reads like zypper.
+	ZypperDup = "zypper-dup"
 )
+
+// rollingOpenSUSE is the os-release IDs upgraded with zypper dist-upgrade.
+var rollingOpenSUSE = []string{"opensuse-tumbleweed", "opensuse-slowroll"}
+
+// family is the manager whose commands read m's packages.
+func family(m string) string {
+	if m == ZypperDup {
+		return Zypper
+	}
+	return m
+}
 
 // Runner runs a command on a server and records it in the audit log.
 type Runner interface {
@@ -45,7 +62,8 @@ type Service struct {
 	emit Emitter
 
 	// mu guards notified: the security fix count last notified per
-	// server, so a check on every connection does not repeat an alert.
+	// server, so a refresh does not repeat an alert, and a drop to 0
+	// can clear it.
 	mu       sync.Mutex
 	notified map[string]int
 }
@@ -84,8 +102,10 @@ type Inventory struct {
 	ListsAge int64 `json:"listsAge"`
 }
 
-// detectLine prints the first package manager found.
-const detectLine = `for m in apt-get dnf yum apk; do command -v "$m" >/dev/null 2>&1 && { echo "$m"; break; }; done`
+// detectLine prints the first package manager found. zypper comes before
+// dnf: openSUSE can have dnf installed, but zypper is its own. The ID line
+// of os-release follows, which tells a rolling openSUSE.
+const detectLine = `for m in apt-get zypper dnf yum apk; do command -v "$m" >/dev/null 2>&1 && { echo "$m"; break; }; done; grep '^ID=' /etc/os-release 2>/dev/null; true`
 
 // Detect tells which package manager the server uses; "" when none known.
 func (s *Service) Detect(ctx context.Context, serverID string) (string, error) {
@@ -93,33 +113,67 @@ func (s *Service) Detect(ctx context.Context, serverID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	switch strings.TrimSpace(string(res.Stdout)) {
-	case "apt-get":
-		return Apt, nil
-	case "dnf":
-		return Dnf, nil
-	case "yum":
-		return Yum, nil
-	case "apk":
-		return Apk, nil
+	return parseDetect(res.Stdout), nil
+}
+
+// uidLine follows detectLine's output with the login's user id.
+const uidLine = `echo "UID=$(id -u)"`
+
+// DetectLogin is Detect, and whether the login is root, in one command.
+func (s *Service) DetectLogin(ctx context.Context, serverID string) (manager string, root bool, err error) {
+	res, err := s.run.RunLine(ctx, serverID, app, detectLine+"; "+uidLine)
+	if err != nil {
+		return "", false, err
 	}
-	return "", nil
+	return parseDetect(res.Stdout), slices.Contains(lines(res.Stdout), "UID=0"), nil
+}
+
+// parseDetect reads detectLine's output: the manager, then os-release's ID.
+func parseDetect(out []byte) string {
+	var m, id string
+	for _, l := range lines(out) {
+		l = strings.TrimSpace(l)
+		if v, ok := strings.CutPrefix(l, "ID="); ok {
+			id = strings.Trim(v, `"'`)
+		} else if m == "" {
+			m = l
+		}
+	}
+	switch m {
+	case "apt-get":
+		return Apt
+	case "dnf":
+		return Dnf
+	case "yum":
+		return Yum
+	case "apk":
+		return Apk
+	case "zypper":
+		if slices.Contains(rollingOpenSUSE, id) {
+			return ZypperDup
+		}
+		return Zypper
+	}
+	return ""
 }
 
 // Commands that read, by manager. None needs root; dnf and yum use only
-// their cache (-C) so a check never downloads metadata as the user.
+// their cache (-C), and zypper does not refresh it, so a check never
+// downloads metadata as the user.
 var (
 	installedLine = map[string]string{
-		Apt: `dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\t${Version}\t${Installed-Size}\t${binary:Summary}\n'`,
-		Dnf: `rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{SIZE}\t%{SUMMARY}\n'`,
-		Yum: `rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{SIZE}\t%{SUMMARY}\n'`,
-		Apk: `apk info -v 2>/dev/null`,
+		Apt:    `dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\t${Version}\t${Installed-Size}\t${binary:Summary}\n'`,
+		Dnf:    `rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{SIZE}\t%{SUMMARY}\n'`,
+		Yum:    `rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{SIZE}\t%{SUMMARY}\n'`,
+		Apk:    `apk info -v 2>/dev/null`,
+		Zypper: `rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{SIZE}\t%{SUMMARY}\n'`,
 	}
 	updatesLine = map[string]string{
-		Apt: `apt list --upgradable 2>/dev/null`,
-		Dnf: `dnf -q -C check-update 2>/dev/null; true`,
-		Yum: `yum -q -C check-update 2>/dev/null; true`,
-		Apk: `apk version -l '<' 2>/dev/null`,
+		Apt:    `apt list --upgradable 2>/dev/null`,
+		Dnf:    `dnf -q -C check-update 2>/dev/null; true`,
+		Yum:    `yum -q -C check-update 2>/dev/null; true`,
+		Apk:    `apk version -l '<' 2>/dev/null`,
+		Zypper: `zypper --non-interactive --quiet --no-refresh list-updates 2>/dev/null`,
 	}
 	securityLine = map[string]string{
 		Dnf: `dnf -q -C updateinfo list --security 2>/dev/null; true`,
@@ -141,13 +195,15 @@ func (s *Service) Inventory(ctx context.Context, serverID string) (Inventory, er
 		return Inventory{}, apperr.New(apperr.CmdMissing, "no known package manager on the server")
 	}
 	inv := Inventory{Manager: m, Installed: []Package{}, Updates: []Update{}}
-	out, err := s.read(ctx, serverID, installedLine[m])
+	// The commands that read, and their output, are the family's.
+	f := family(m)
+	out, err := s.read(ctx, serverID, installedLine[f])
 	if err != nil {
 		return Inventory{}, err
 	}
-	inv.Installed = parseInstalled(m, out)
+	inv.Installed = parseInstalled(f, out)
 
-	out, err = s.read(ctx, serverID, updatesLine[m])
+	out, err = s.read(ctx, serverID, updatesLine[f])
 	if err != nil {
 		return Inventory{}, err
 	}
@@ -155,9 +211,9 @@ func (s *Service) Inventory(ctx context.Context, serverID string) (Inventory, er
 	for _, p := range inv.Installed {
 		current[p.Name] = p.Version
 	}
-	inv.Updates = parseUpdates(m, out, current)
+	inv.Updates = parseUpdates(f, out, current)
 
-	if line, ok := securityLine[m]; ok {
+	if line, ok := securityLine[f]; ok {
 		out, err := s.read(ctx, serverID, line)
 		if err != nil {
 			return Inventory{}, err
@@ -171,6 +227,7 @@ func (s *Service) Inventory(ctx context.Context, serverID string) (Inventory, er
 		}
 		inv.ListsAge = parseListsAge(out)
 	}
+	s.notifySecurity(serverID, inv)
 	return inv, nil
 }
 
@@ -210,7 +267,7 @@ func parseInstalled(m string, out []byte) []Package {
 			}
 			kb, _ := strconv.ParseInt(strings.TrimSpace(f[3]), 10, 64)
 			p = Package{Name: f[1], Version: f[2], Size: kb * 1024, Summary: f[4]}
-		case Dnf, Yum:
+		case Dnf, Yum, Zypper:
 			f := strings.SplitN(l, "\t", 4)
 			if len(f) < 4 || f[0] == "gpg-pubkey" {
 				continue
@@ -277,6 +334,21 @@ func parseUpdates(m string, out []byte, current map[string]string) []Update {
 				continue
 			}
 			ups = append(ups, Update{Name: name, Current: ver, Available: f[2]})
+		case Zypper:
+			// "v | repo | name | current | available | arch"; the header,
+			// its rule and warnings have other shapes. The columns' names
+			// follow the locale, the "v" does not. The column bar may be
+			// drawn as "│" rather than "|" (box drawing, by zypper's table
+			// style or locale), so both split.
+			f := strings.Split(strings.ReplaceAll(l, "│", "|"), "|")
+			if len(f) != 6 || strings.TrimSpace(f[0]) != "v" {
+				continue
+			}
+			ups = append(ups, Update{
+				Name:      strings.TrimSpace(f[2]),
+				Current:   strings.TrimSpace(f[3]),
+				Available: strings.TrimSpace(f[4]),
+			})
 		}
 	}
 	slices.SortFunc(ups, func(a, b Update) int { return strings.Compare(a.Name, b.Name) })

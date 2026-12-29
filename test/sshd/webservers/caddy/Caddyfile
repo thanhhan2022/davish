@@ -1,0 +1,11 @@
+{
+	auto_https off
+	http_port 8082
+	https_port 8443
+}
+
+main.test {
+  reverse_proxy 127.0.0.1:8080
+}
+
+import sites/*

@@ -72,12 +72,28 @@ type File struct {
 type Service struct {
 	conns Conns
 	run   Runner
+	root  Root
 	log   *slog.Logger
+
+	mu sync.Mutex
+	// searches holds the cancel of each running Search and FolderSizes, by
+	// the token the frontend chose, so it can end them.
+	searches map[string]context.CancelFunc
 }
 
 // New creates the service.
 func New(conns Conns, run Runner, log *slog.Logger) *Service {
 	return &Service{conns: conns, run: run, log: log}
+}
+
+// sftpOnly reports whether serverID must not run a command. A connection
+// source that does not say (tests, older callers) is a full SSH login.
+func (s *Service) sftpOnly(serverID string) bool {
+	type only interface {
+		SFTPOnly(string) bool
+	}
+	q, ok := s.conns.(only)
+	return ok && q.SFTPOnly(serverID)
 }
 
 // Home returns the directory the SFTP session starts in, normally the
@@ -232,6 +248,26 @@ func (s *Service) Mkdir(_ context.Context, serverID, p string) error {
 		return mapErr("mkdir", err)
 	}
 	return nil
+}
+
+// Create makes the empty file p. It never replaces anything: O_EXCL also
+// covers a file that appears after the check.
+func (s *Service) Create(_ context.Context, serverID, p string) error {
+	if err := CheckPath(p); err != nil {
+		return err
+	}
+	sc, err := s.conns.SFTP(serverID)
+	if err != nil {
+		return err
+	}
+	if err := mustNotExist(sc, p); err != nil {
+		return err
+	}
+	f, err := sc.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return mapErr("create", err)
+	}
+	return f.Close()
 }
 
 // Rename moves from to to. It never replaces an existing to.

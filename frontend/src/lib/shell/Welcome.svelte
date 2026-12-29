@@ -1,17 +1,20 @@
 <script lang="ts">
   import { startDemo } from '../api/runtime'
   import { lang, t } from '../i18n'
+  import { bindings, serverKeys } from '../keys/bindings.svelte'
   import DavishMark from '../ui/DavishMark.svelte'
   import Icon from '../ui/Icon.svelte'
   import type { IconName } from '../ui/icons'
-  import { isMac } from './platform'
+  import type { Snippet } from 'svelte'
 
   interface Props {
     onadd: () => void
     onimport: () => void
+    /** More ways in, under the links (the phone's scan and guide). */
+    more?: Snippet
   }
 
-  let { onadd, onimport }: Props = $props()
+  let { onadd, onimport, more }: Props = $props()
 
   const points: readonly { icon: IconName; title: string; body: string }[] = t.welcome.points
 </script>
@@ -39,7 +42,8 @@
   </button>
   <button type="button" class="link" onclick={onimport}>{t.welcome.import}</button>
   <button type="button" class="link" onclick={() => startDemo(lang)}>{t.demo.start}</button>
-  <p class="foot">{t.welcome.foot(isMac ? '⌘' : 'Ctrl+')}</p>
+  {@render more?.()}
+  <p class="foot">{t.welcome.foot(serverKeys(), bindings.label('global.spotlight'))}</p>
 </section>
 
 <style>

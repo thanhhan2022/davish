@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { MASCOTS } from '../mascot/mood'
+
 let stored: unknown = null
 const saves: [string, unknown][] = []
 const relaunch = vi.fn<() => Promise<void>>()
@@ -40,16 +42,44 @@ describe('i18n', () => {
     expect(savedLang()).toBe('vi')
     system('en-GB')
     expect(savedLang()).toBe('en')
-    system('fr-FR')
+    system('it-IT')
     expect(savedLang()).toBe('en')
+    system('zh-CN')
+    expect(savedLang()).toBe('zh')
+    system('zh-TW')
+    expect(savedLang()).toBe('zh')
+    system('es-ES')
+    expect(savedLang()).toBe('es')
+    system('es-MX')
+    expect(savedLang()).toBe('es')
+    system('de-DE')
+    expect(savedLang()).toBe('de')
+    system('de-AT')
+    expect(savedLang()).toBe('de')
+    system('ko-KR')
+    expect(savedLang()).toBe('ko')
+    system('fr-FR')
+    expect(savedLang()).toBe('fr')
+    system('fr-CA')
+    expect(savedLang()).toBe('fr')
+    system('fr-BE')
+    expect(savedLang()).toBe('fr')
+    system('ar-SA')
+    expect(savedLang()).toBe('ar')
+    system('ar-EG')
+    expect(savedLang()).toBe('ar')
+    system('pt-BR')
+    expect(savedLang()).toBe('pt')
+    system('pt-PT')
+    expect(savedLang()).toBe('pt')
   })
 
   it('prefers the saved choice, and the URL over both', async () => {
     const { savedLang } = await fresh()
     stored = 'en'
     expect(savedLang()).toBe('en')
-    system('en-US', '?demo&lang=vi')
-    expect(savedLang()).toBe('vi')
+    system('en-US', '?demo&lang=ar')
+    expect(savedLang()).toBe('ar')
     stored = 'klingon'
     system('vi-VN')
     expect(savedLang()).toBe('vi')
@@ -63,6 +93,62 @@ describe('i18n', () => {
     expect(i18n.t.apps.settings).toBe('Settings')
     await i18n.loadLang('vi')
     expect(i18n.t.apps.settings).toBe('Cài đặt')
+    await i18n.loadLang('zh')
+    expect(i18n.locale).toBe('zh-CN')
+    expect(i18n.t.apps.settings).toBe('设置')
+    await i18n.loadLang('es')
+    expect(i18n.locale).toBe('es-ES')
+    expect(i18n.t.apps.settings).toBe('Ajustes')
+    await i18n.loadLang('de')
+    expect(i18n.locale).toBe('de-DE')
+    expect(i18n.t.apps.settings).toBe('Einstellungen')
+    await i18n.loadLang('ko')
+    expect(i18n.locale).toBe('ko-KR')
+    expect(i18n.t.apps.settings).toBe('설정')
+    await i18n.loadLang('fr')
+    expect(i18n.locale).toBe('fr-FR')
+    expect(i18n.t.apps.settings).toBe('Réglages')
+    await i18n.loadLang('ar')
+    expect(i18n.lang).toBe('ar')
+    expect(i18n.locale).toBe('ar')
+    expect(i18n.t.apps.settings).toBe('الإعدادات')
+    expect(i18n.t.menu.importServers).toContain('~/.ssh/config')
+    expect(i18n.t.serverDialog.confirmDelete('demo-vps')).toContain('demo-vps')
+    expect(i18n.t.cron.dayNames).toHaveLength(7)
+    expect(i18n.t.docker.ago(2, 'day', false)).toBe('قبل يومين')
+    await i18n.loadLang('pt')
+    expect(i18n.locale).toBe('pt-BR')
+    expect(i18n.t.apps.settings).toBe('Configurações')
+  })
+
+  it('provides every mascot name in each catalog and in Settings search', async () => {
+    const i18n = await fresh()
+    const { searchPanes } = await import('../../apps/settings/panes')
+    await i18n.loadLang('en')
+    expect(i18n.t.settings.mascotNames).toMatchObject({
+      gecko: 'Gecko',
+      tldragon: 'TL Dragon',
+      fox: 'Fox',
+      sdog: 'Dog',
+    })
+    await i18n.loadLang('vi')
+    expect(i18n.t.settings.mascotNames).toMatchObject({
+      gecko: 'Tắc kè',
+      tldragon: 'Rồng TL',
+      fox: 'Cáo',
+      sdog: 'Chó',
+    })
+    for (const lang of i18n.LANGS) {
+      await i18n.loadLang(lang)
+      const local = i18n.t.settings.mascotNames
+      expect(Object.keys(local).sort()).toEqual([...MASCOTS].sort())
+      for (const id of MASCOTS) {
+        expect(local[id].trim()).not.toBe('')
+        expect(searchPanes(local[id])).toContain('menubar')
+      }
+    }
+    await i18n.loadLang('zh')
+    expect(i18n.t.settings.mascotNames.penguin).toBe('企鹅')
   })
 
   it('saves the new language and restarts Davish', async () => {
@@ -81,6 +167,35 @@ describe('i18n', () => {
     relaunch.mockRejectedValue(new Error('not an app bundle'))
     await i18n.switchLang('en')
     expect(reload).toHaveBeenCalledOnce()
+  })
+
+  // App help names a shortcut through its command, so the line follows the
+  // keys someone chose. Only macOS's native ⌘C / ⌘V stays written out.
+  describe.each([
+    ['macOS', 'Macintosh'],
+    ['Windows', 'Windows NT 10.0'],
+  ])('app help on %s', (_os, userAgent) => {
+    it('writes no shortcut by hand and names only known commands', async () => {
+      vi.stubGlobal('navigator', { language: 'vi-VN', userAgent })
+      const i18n = await fresh()
+      const { commandById } = await import('../keys/commands')
+      for (const lang of i18n.LANGS) {
+        await i18n.loadLang(lang)
+        const written: string[] = []
+        for (const [app, h] of Object.entries(i18n.t.help.apps)) {
+          for (const line of [h.does, ...h.actions, ...h.keys, ...h.runs]) {
+            if (typeof line !== 'string') {
+              expect(commandById(line.command), `${lang} ${app}: ${line.command}`).toBeDefined()
+              continue
+            }
+            if (/⌘|Ctrl\+/.test(line)) written.push(`${app}: ${line}`)
+          }
+        }
+        expect(written, lang).toEqual(
+          userAgent === 'Macintosh' ? [expect.stringMatching(/^terminal: ⌘C \/ ⌘V/)] : [],
+        )
+      }
+    })
   })
 
   it('does nothing for the current language', async () => {

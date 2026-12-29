@@ -10,12 +10,18 @@ import (
 // CronList returns the user's cron jobs and, read-only, the system ones,
 // with their next runs.
 func (a *App) CronList(serverID string) (cron.Table, error) {
+	if err := a.lock.Check(); err != nil {
+		return cron.Table{}, err
+	}
 	return a.cron.List(a.ctx, serverID)
 }
 
 // CronPlan works out a change to the user's crontab for the confirmation,
 // without making it.
 func (a *App) CronPlan(serverID string, change cron.Change) (cron.Plan, error) {
+	if err := a.lock.Check(); err != nil {
+		return cron.Plan{}, err
+	}
 	return a.cron.Plan(a.ctx, serverID, change)
 }
 
@@ -25,11 +31,14 @@ func (a *App) CronApply(serverID string, change cron.Change, plan cron.Plan) err
 	if err := a.lock.Check(); err != nil {
 		return err
 	}
-	return a.cron.Apply(a.ctx, serverID, change, plan)
+	return a.cron.Apply(a.change(), serverID, change, plan)
 }
 
 // CronRuns returns the system log lines of a job's latest runs.
 func (a *App) CronRuns(serverID, command string) (cron.Runs, error) {
+	if err := a.lock.Check(); err != nil {
+		return cron.Runs{}, err
+	}
 	return a.cron.Runs(a.ctx, serverID, command)
 }
 

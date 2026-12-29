@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"path"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -21,21 +22,29 @@ import (
 
 	"davish/internal/apperr"
 	"davish/internal/events"
+	"davish/internal/platform"
 	"davish/internal/shellx"
 )
 
 //go:embed prompt.bash
 var promptScript string
 
+// tmuxName is a tmux session name Davish gives (davish-1…), safe on a
+// command line and to tmux, which reads "." and ":" as targets.
+var tmuxName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
+
 // promptCommand starts bash with Davish's prompt. The script travels as one
 // quoted argument and bash reads it through process substitution, so nothing
-// is written on the server (docs/adr/0004). The login shell runs this line,
+// is written on the server (.claude/docs/adr/0004). The login shell runs this line,
 // which is why it is only used when that shell is bash.
 var promptCommand = "exec bash --rcfile <(printf '%s\\n' " + shellx.Quote(promptScript) + ") -i"
 
-// ClientSource hands out the live SSH client of a server.
+// ClientSource hands out the live SSH client of a server and tells what OS
+// it runs. WaitPlatform waits (a few seconds at most) for the detection that
+// follows a connect.
 type ClientSource interface {
 	Client(serverID string) (*ssh.Client, error)
+	WaitPlatform(ctx context.Context, serverID string) platform.OS
 }
 
 // Emitter pushes events to the frontend.
@@ -72,10 +81,41 @@ type Service struct {
 }
 
 type session struct {
-	serverID string
-	ssh      *ssh.Session
-	stdin    io.WriteCloser
+	serverID string // '' for a shell on this computer (ADR 0034)
+	ctl      control
+
+	// writeMu serializes writes to stdin. Each Wails call runs on its own
+	// goroutine, and x/crypto/ssh builds every data packet of a channel in
+	// one shared buffer: two keys written at once could send a corrupt
+	// packet, and the server then drops the whole connection.
+	writeMu sync.Mutex
+	stdin   io.WriteCloser
 }
+
+// control is what Resize, Close and CloseAll need from a session: an SSH
+// session on a server, or a PTY on this computer.
+type control interface {
+	resize(cols, rows int) error
+	// hangup ends the shell as a closed terminal window would.
+	hangup()
+	// kill ends it at once, on shutdown.
+	kill()
+}
+
+// sshControl drives a session on a server.
+type sshControl struct{ sess *ssh.Session }
+
+func (c sshControl) resize(cols, rows int) error { return c.sess.WindowChange(rows, cols) }
+
+func (c sshControl) hangup() {
+	// Closing alone hangs up the PTY, which a command that has not yet
+	// taken it as its terminal can miss; the server then waits for the
+	// command. A signal goes to the process itself. Old servers ignore it.
+	c.sess.Signal(ssh.SIGHUP) //nolint:errcheck,gosec // best effort
+	c.sess.Close()            //nolint:errcheck,gosec // ends the session either way
+}
+
+func (c sshControl) kill() { c.sess.Close() } //nolint:errcheck,gosec // shutting down
 
 // New creates the service; call Close on shutdown.
 func New(clients ClientSource, emit Emitter, log *slog.Logger) *Service {
@@ -87,6 +127,17 @@ func New(clients ClientSource, emit Emitter, log *slog.Logger) *Service {
 // shells open untouched. A non-empty dir is where the shell starts; if it
 // cannot be entered the shell starts in the home directory instead.
 func (s *Service) Start(ctx context.Context, serverID string, cols, rows int, prompt bool, dir string) (string, error) {
+	return s.StartIn(ctx, serverID, cols, rows, prompt, dir, "")
+}
+
+// StartIn is Start, and with a tmux session name the shell opens in that
+// tmux session: made if it does not exist, joined again if it does, so a
+// phone that lost its connection finds its work where it left it. A
+// server without tmux gets the shell Start gives.
+func (s *Service) StartIn(ctx context.Context, serverID string, cols, rows int, prompt bool, dir, tmux string) (string, error) {
+	if tmux != "" && !tmuxName.MatchString(tmux) {
+		return "", apperr.New(apperr.InvalidInput, "not a tmux session name")
+	}
 	if err := checkSize(cols, rows); err != nil {
 		return "", err
 	}
@@ -96,30 +147,99 @@ func (s *Service) Start(ctx context.Context, serverID string, cols, rows int, pr
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	// A terminal opened right after connecting waits for the OS to be known,
+	// or it would choose before detection has finished. The OS first, then
+	// the client: a reconnect during the wait must not leave a closed client
+	// in hand.
+	os := s.clients.WaitPlatform(ctx, serverID)
 	client, err := s.clients.Client(serverID)
 	if err != nil {
 		return "", err
 	}
-	command := shellCommand(prompt && loginShellIsBash(client), dir)
+	// The prompt and start directory are POSIX shell lines; a Windows
+	// server gets its plain login shell (cmd.exe or PowerShell).
+	command := ""
+	if os != platform.Windows {
+		command = shellCommand(prompt && loginShellIsBash(client), dir, tmux)
+	}
+	id, _, err := s.open(serverID, client, cols, rows, command, nil)
+	return id, err
+}
+
+// Run runs command on a PTY, as `ssh -t host command` would, for a run
+// on several servers at once (.claude/docs/adr/0021). It shares term:data,
+// term:exit and Write/Resize/Close with the terminal. onStart, when set,
+// gets the session ID before any output is sent; the channel yields the
+// exit code (-1 when the connection dropped) once the session ends.
+func (s *Service) Run(ctx context.Context, serverID string, cols, rows int, command string, onStart func(id string)) (string, <-chan int, error) {
+	if err := checkSize(cols, rows); err != nil {
+		return "", nil, err
+	}
+	if strings.TrimSpace(command) == "" {
+		return "", nil, apperr.New(apperr.InvalidInput, "empty command")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	client, err := s.clients.Client(serverID)
+	if err != nil {
+		return "", nil, err
+	}
+	return s.open(serverID, client, cols, rows, command, onStart)
+}
+
+// open starts command (the login shell when empty) on a new PTY session
+// and pumps its output until it ends.
+func (s *Service) open(serverID string, client *ssh.Client, cols, rows int, command string, onStart func(string)) (string, <-chan int, error) {
 	sess, err := client.NewSession()
 	if err != nil {
-		return "", apperr.Wrap(apperr.ConnNotConnected, "cannot open a session", err)
+		return "", nil, apperr.Session(err)
+	}
+	// Some servers answer a shell request with a sentence instead of a shell:
+	// github.com says "Hi …! You've successfully authenticated, but GitHub
+	// does not provide shell access." That sentence is the whole answer, and
+	// dropping it leaves a dialog that explains nothing.
+	early := &earlyText{}
+	var earlyDone chan struct{}
+	if r, serr := sess.StderrPipe(); serr == nil {
+		earlyDone = make(chan struct{})
+		go func() {
+			defer close(earlyDone)
+			_, _ = io.Copy(early, r) //nolint:errcheck // the text is a courtesy
+		}()
+	}
+	finishEarly := func() string {
+		if earlyDone == nil {
+			return ""
+		}
+		select {
+		case <-earlyDone:
+		case <-time.After(500 * time.Millisecond):
+		}
+		return strings.TrimSpace(early.String())
 	}
 	stdin, stdout, err := startShell(sess, cols, rows, command)
 	if err != nil {
 		sess.Close() //nolint:errcheck,gosec // failed to start
-		return "", err
+		if said := finishEarly(); said != "" {
+			return "", nil, apperr.Wrap(apperr.ConnNotConnected, strings.SplitN(said, "\n", 2)[0], err)
+		}
+		return "", nil, err
 	}
 
 	id, err := newID()
 	if err != nil {
 		sess.Close() //nolint:errcheck,gosec // failed to start
-		return "", err
+		return "", nil, err
 	}
 	s.mu.Lock()
-	s.sessions[id] = &session{serverID: serverID, ssh: sess, stdin: stdin}
+	s.sessions[id] = &session{serverID: serverID, ctl: sshControl{sess}, stdin: stdin}
 	s.mu.Unlock()
+	if onStart != nil {
+		onStart(id)
+	}
 
+	done := make(chan int, 1)
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -130,9 +250,10 @@ func (s *Service) Start(ctx context.Context, serverID string, cols, rows int, pr
 		s.mu.Unlock()
 		s.emit.Emit(events.TermExit, Exit{ID: id, Code: code})
 		s.log.Info("terminal closed", "server", serverID, "code", code)
+		done <- code
 	}()
 	s.log.Info("terminal opened", "server", serverID)
-	return id, nil
+	return id, done, nil
 }
 
 // loginShellIsBash asks the server for the user's login shell. Any failure
@@ -148,14 +269,23 @@ func loginShellIsBash(client *ssh.Client) bool {
 }
 
 // shellCommand is what the session runs: empty for the plain login shell.
-func shellCommand(prompt bool, dir string) string {
+func shellCommand(prompt bool, dir, tmux string) string {
 	command := ""
 	if prompt {
 		command = promptCommand
-	} else if dir != "" {
+	} else if dir != "" || tmux != "" {
 		// sshd runs a command through the login shell with -c, which is not
 		// a login shell; exec one so profiles load as usual.
 		command = `exec "$SHELL" -l`
+	}
+	if tmux != "" {
+		// tmux when the server has it; the shell above when it does not.
+		// Mouse on for Davish's session only (never -g: the person's own
+		// sessions keep their settings), so a swipe scrolls its history
+		// on a phone, as a wheel does.
+		command = "if command -v tmux >/dev/null 2>&1; then exec " +
+			shellx.Cmd("tmux", "new-session", "-A", "-s", tmux, ";", "set-option", "-t", tmux, "mouse", "on").String() +
+			"; fi; " + command
 	}
 	if dir != "" {
 		command = shellx.Cmd("cd", "--", dir).String() + " 2>/dev/null; " + command
@@ -190,6 +320,33 @@ func startShell(sess *ssh.Session, cols, rows int, command string) (io.WriteClos
 		return nil, nil, apperr.Wrap(apperr.ConnNotConnected, "cannot start the shell", err)
 	}
 	return stdin, stdout, nil
+}
+
+// earlyText keeps the first few kilobytes a server says before the shell
+// starts, and is written by one goroutine and read by another.
+type earlyText struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+const earlyLimit = 4 << 10
+
+func (e *earlyText) Write(p []byte) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if room := earlyLimit - len(e.buf); room > 0 {
+		if len(p) > room {
+			p = p[:room]
+		}
+		e.buf = append(e.buf, p...)
+	}
+	return len(p), nil
+}
+
+func (e *earlyText) String() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return string(e.buf)
 }
 
 // pump forwards output in batches of at most flushEvery until EOF.
@@ -248,7 +405,10 @@ func (s *Service) Write(id, data string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.WriteString(sess.stdin, data); err != nil {
+	sess.writeMu.Lock()
+	_, err = io.WriteString(sess.stdin, data)
+	sess.writeMu.Unlock()
+	if err != nil {
 		return apperr.Wrap(apperr.TermClosed, "terminal session is closed", err)
 	}
 	return nil
@@ -263,7 +423,7 @@ func (s *Service) Resize(id string, cols, rows int) error {
 	if err != nil {
 		return err
 	}
-	if err := sess.ssh.WindowChange(rows, cols); err != nil {
+	if err := sess.ctl.resize(cols, rows); err != nil {
 		return apperr.Wrap(apperr.TermClosed, "terminal session is closed", err)
 	}
 	return nil
@@ -275,7 +435,7 @@ func (s *Service) Close(id string) error {
 	if err != nil {
 		return err
 	}
-	sess.ssh.Close() //nolint:errcheck,gosec // ends the session either way
+	sess.ctl.hangup()
 	return nil
 }
 
@@ -283,7 +443,7 @@ func (s *Service) Close(id string) error {
 func (s *Service) CloseAll() {
 	s.mu.Lock()
 	for _, sess := range s.sessions {
-		sess.ssh.Close() //nolint:errcheck,gosec // shutting down
+		sess.ctl.kill()
 	}
 	s.mu.Unlock()
 	s.wg.Wait()

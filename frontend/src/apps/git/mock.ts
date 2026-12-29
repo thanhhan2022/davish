@@ -4,7 +4,12 @@ import type {
   CloneSpec,
   Branch,
   Commit,
+  DeployInfo,
+  DeployLine,
+  DeployStep,
   Diff,
+  HostLogin,
+  Identity,
   DiffRequest,
   GitOp,
   OpResult,
@@ -16,9 +21,9 @@ import type {
 const delay = <T>(v: T, ms = 200) => new Promise<T>((r) => setTimeout(() => r(v), ms))
 
 const repos: Repo[] = [
-  { path: '/home/deploy/api', name: 'api' },
-  { path: '/srv/docs', name: 'docs' },
-  { path: '/var/www/shop', name: 'shop' },
+  { path: '/home/deploy/api', name: 'api', host: 'github.com', owner: 'acme' },
+  { path: '/srv/docs', name: 'docs', host: 'gitlab.com', owner: 'team' },
+  { path: '/var/www/shop', name: 'shop', host: 'github.com', owner: 'octocat' },
 ]
 
 const subjects = [
@@ -93,8 +98,8 @@ function commits(dir: string): Commit[] {
 
 export const mockFind = (extra: string[]): Promise<Repo[]> =>
   delay(
-    [...repos, ...extra.map((p) => ({ path: `${p}/app`, name: 'app' }))].sort((a, b) =>
-      a.path.localeCompare(b.path),
+    [...repos, ...extra.map((p) => ({ path: `${p}/app`, name: 'app', host: '', owner: '' }))].sort(
+      (a, b) => a.path.localeCompare(b.path),
     ),
   )
 
@@ -232,11 +237,82 @@ export const mockInitCommand = (dir: string, remote: string, url: string): Promi
 export const mockRemoteCommand = (dir: string, remote: string, url: string): Promise<string> =>
   Promise.resolve(`cd -- ${dir} && git remote set-url ${remote || 'origin'} ${url}`)
 
-export function mockDeployLine(dir: string, steps: string[]): Promise<string> {
-  const kept = steps.map((s) => s.trim()).filter((s) => s && !s.startsWith('#'))
-  const body = kept.flatMap((s, i) => [`echo '▶ ${i + 1}/${kept.length}  ${s}'`, `{ ${s}; }`])
-  return Promise.resolve(
-    [`cd -- ${dir}`, ...body, "echo '✓ Deploy finished'"].join(' && ') +
-      " || echo '✗ Deploy stopped: the step above failed'",
-  )
+export function mockDeployInfo(dir: string): Promise<DeployInfo> {
+  const shop = dir === '/var/www/shop'
+  return delay({
+    pull: { name: 'git pull', command: 'git pull --ff-only', sudo: false },
+    install: shop ? { name: 'npm', command: 'npm ci', sudo: false } : null,
+    builds: shop
+      ? [
+          { name: 'build', command: 'npm run build', sudo: false },
+          { name: 'lint', command: 'npm run lint', sudo: false },
+        ]
+      : [],
+    runners: shop
+      ? [
+          { kind: 'pm2', name: 'shop', command: 'pm2 restart shop', sudo: false },
+          {
+            kind: 'systemd',
+            name: 'shop-worker.service',
+            command: 'sudo systemctl restart shop-worker.service',
+            sudo: true,
+          },
+        ]
+      : [{ kind: 'compose', name: 'api', command: 'docker compose up -d --build', sudo: false }],
+    compose: !shop,
+  })
 }
+
+export function mockDeployLine(dir: string, steps: DeployStep[]): Promise<DeployLine> {
+  const kept = steps.filter((s) => s.command.trim() && !s.command.trim().startsWith('#'))
+  const body = kept.flatMap((s, i) => [
+    `echo '▶ ${i + 1}/${kept.length}  ${s.label}'`,
+    `{ ${s.command}; }`,
+  ])
+  const line =
+    [`cd -- ${dir}`, ...body, "echo '✓ Deploy finished'"].join(' && ') +
+    " || echo '✗ Deploy stopped: the step above failed'"
+  return Promise.resolve({
+    line,
+    nonce: 'mock',
+    steps: kept.map((s) => s.label || s.command),
+    sudo: kept.some((s) => /(^|[\s;&|(])sudo\s/.test(s.command)),
+  })
+}
+
+export const mockIdentity = (): Promise<Identity> =>
+  delay({
+    user: 'deploy',
+    home: '/home/deploy',
+    host: 'web-1',
+    gitName: 'Deploy Bot',
+    gitEmail: 'deploy@example.com',
+    helper: '',
+    keys: [
+      {
+        type: 'ED25519',
+        bits: 256,
+        fingerprint: 'SHA256:q1w2e3r4t5y6u7i8o9p0',
+        comment: 'deploy@web-1',
+      },
+    ],
+    hosts: [],
+  })
+
+// GitHub answers at once; GitLab, which this server never reaches, late.
+export const mockHostLogin = (host: string): Promise<HostLogin> =>
+  host === 'github.com'
+    ? delay({ host, state: 'ok', account: 'octocat', deploy: false }, 600)
+    : delay({ host, state: 'unreachable', account: '', deploy: false }, 4000)
+
+// A private https repository needs a token, so it goes to a terminal.
+export const mockClone = (_serverID: string, spec: CloneSpec): Promise<OpResult> =>
+  delay(
+    spec.url.includes('private')
+      ? {
+          output:
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+          error: 'GIT_AUTH_FAILED',
+        }
+      : { output: `Cloning into '${spec.dir}'...`, error: '' },
+  )

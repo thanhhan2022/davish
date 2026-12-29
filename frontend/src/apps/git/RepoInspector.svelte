@@ -7,10 +7,11 @@
 
 <script lang="ts">
   import type { Diff, Status } from '../../lib/api/git'
-  import { t } from '../../lib/i18n'
+  import { locale, t } from '../../lib/i18n'
   import Empty from '../../lib/ui/Empty.svelte'
   import Icon from '../../lib/ui/Icon.svelte'
   import { openFilesAt, openTerminalAt } from '../../lib/wm/intents.svelte'
+  import DeployHistory from './DeployHistory.svelte'
   import DiffView from './DiffView.svelte'
   import RepoActions from './RepoActions.svelte'
 
@@ -27,7 +28,7 @@
 
   let { serverID, dir, status, sel, diff, diffError, onchanged }: Props = $props()
 
-  const dateTime = (s: number) => new Date(s * 1000).toLocaleString('vi-VN')
+  const dateTime = (s: number) => new Date(s * 1000).toLocaleString(locale)
 </script>
 
 {#if sel}
@@ -89,16 +90,17 @@
       {/if}
     </dl>
     <div class="actions">
-      <button type="button" class="btn" onclick={() => openFilesAt(serverID, dir)}>
+      <button type="button" class="btn-sm" onclick={() => openFilesAt(serverID, dir)}>
         <Icon name="files" size={13} />
         {t.git.openFiles}
       </button>
-      <button type="button" class="btn" onclick={() => openTerminalAt(serverID, dir)}>
+      <button type="button" class="btn-sm" onclick={() => openTerminalAt(serverID, dir)}>
         <Icon name="terminal" size={13} />
         {t.git.openTerminal}
       </button>
     </div>
     <RepoActions {serverID} {dir} {status} {onchanged} />
+    <DeployHistory {serverID} {dir} />
   </section>
 {:else}
   <Empty icon="gitBranch" title={t.git.loading} />
@@ -192,12 +194,6 @@
   .actions {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
-  }
-
-  .actions .btn {
-    display: inline-flex;
-    align-items: center;
     gap: 6px;
   }
 
